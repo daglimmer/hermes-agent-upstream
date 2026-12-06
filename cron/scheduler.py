@@ -1550,7 +1550,11 @@ def _apply_monitor_gate(
             True, f"{header}**Status:** no_change (agent run suppressed)\n", SILENT_MARKER, None,
         ), extra_prompt, None
     # Changed (or first run): pass monitor output through the runtime-data seam. Keep any manual
-    # per-run prompt separate: it remains user input and is therefore still strict-scanned.
+    # per-run prompt separate: it remains user input and is therefore still strict-scanned. Stage
+    # the detected change on the job dict; run_job commits it only after the agent run succeeds, so
+    # a failed run re-detects the same change next tick instead of consuming the alert.
+    from cron.monitor import PENDING_COMMIT_KEY
+    job[PENDING_COMMIT_KEY] = _mon.pending
     return None, extra_prompt, _mon.context_block
 
 
@@ -2542,6 +2546,11 @@ def run_job(
         early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
         if early is not None:
             return early
+        # A monitor change detected this tick is staged on the job dict by the gate; hold it locally
+        # and commit it only after the agent run succeeds (below), so a failed run leaves the stored
+        # hash untouched and the next tick re-detects the change. Popping keeps it off jobs.json.
+        from cron.monitor import PENDING_COMMIT_KEY
+        _monitor_pending = job.pop(PENDING_COMMIT_KEY, None)
         from run_agent import AIAgent
 
         logger.info("Running job '%s' (ID: %s)", job_name, job_id)
@@ -2588,6 +2597,12 @@ def run_job(
         )
         logger.info("Job '%s' completed successfully", job_name)
         _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
+        if _monitor_pending is not None:
+            # The agent run for this detected change succeeded: commit the monitor hash + snapshot
+            # so the next identical tick suppresses. On any failure above this line the change is
+            # never committed, so the alert re-arms instead of being silently consumed.
+            from cron.monitor import commit_monitor_state
+            commit_monitor_state(job_id, *_monitor_pending)
         return True, output, final_response, None
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only

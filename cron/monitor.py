@@ -8,6 +8,12 @@ CHANGE DETECTED" block (capped unified diff + new output) is injected into the p
 failure → an ERROR, never a change, and the stored hash is left untouched. State:
 ``job["monitor_state"]`` in jobs.json (hash + last_changed_at) and
 ``OUTPUT_DIR/<job_id>/monitor_last_output.txt`` (for the diff).
+
+The stored hash means "content the agent has SUCCESSFULLY processed", not "content we have seen".
+``check_monitor`` therefore only *stages* a detected change (``MonitorOutcome.pending``); the
+scheduler commits it via ``commit_monitor_state`` once the agent run succeeds. A failed agent run
+leaves the stored hash untouched, so the next tick re-detects the same change and re-wakes the
+agent — an alert is never silently consumed by a run that did not complete.
 """
 
 from __future__ import annotations
@@ -30,6 +36,11 @@ MAX_URL_REDIRECTS = 5
 
 _SNAPSHOT_FILENAME = "monitor_last_output.txt"
 
+# In-memory key under which the scheduler holds a staged monitor change between detection
+# (``check_monitor``) and commit (``commit_monitor_state`` after a successful agent run). Never
+# written to jobs.json — it lives only on the in-memory job dict for the duration of one run.
+PENDING_COMMIT_KEY = "_monitor_pending_commit"
+
 
 @dataclass
 class MonitorOutcome:
@@ -40,6 +51,8 @@ class MonitorOutcome:
     first_run: bool = False
     context_block: Optional[str] = None
     error: Optional[str] = None
+    # (new_hash, output) staged for commit after the agent run succeeds; None when nothing changed.
+    pending: Optional[tuple] = None
 
 
 def hash_monitor_output(output: str) -> str:
@@ -155,9 +168,10 @@ def job_has_monitor(job: dict) -> bool:
 def check_monitor(job: dict) -> MonitorOutcome:
     """Run the monitor source and decide whether the agent should run.
 
-    On change (or first run) the new hash + snapshot are persisted BEFORE the agent runs — detection
-    time is the state boundary, so a failed agent run doesn't re-alert on the same content forever.
-    On failure nothing is persisted.
+    On change (or first run) the new hash + snapshot are STAGED on the outcome (``pending``) and
+    committed by the scheduler via ``commit_monitor_state`` only AFTER the agent run succeeds. A
+    failed agent run leaves the stored hash untouched, so the next tick re-detects the same change
+    and re-wakes the agent. On source failure nothing is staged or persisted.
     """
     job_id = str(job.get("id") or "")
     ok, output = _run_monitor_source(job)
@@ -193,11 +207,17 @@ def check_monitor(job: dict) -> MonitorOutcome:
             f"### Diff (previous → current)\n\n```diff\n{diff}\n```\n\n" + current
         )
 
-    _persist_monitor_state(job_id, new_hash, output)
-    return MonitorOutcome(ok=True, changed=True, first_run=first_run, context_block=context_block)
+    return MonitorOutcome(ok=True, changed=True, first_run=first_run, context_block=context_block,
+                          pending=(new_hash, output))
 
 
-def _persist_monitor_state(job_id: str, new_hash: str, output: str) -> None:
+def commit_monitor_state(job_id: str, new_hash: str, output: str) -> None:
+    """Persist the staged monitor hash + snapshot after the agent run for a change succeeded.
+
+    Until this runs the stored hash still reflects the last successfully processed output, so a
+    failed run re-detects the change on the next tick (the alert keeps ringing) instead of being
+    consumed at detection time.
+    """
     from cron.jobs import _hermes_now, update_job
 
     _write_last_output(job_id, output)
