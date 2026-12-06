@@ -198,3 +198,128 @@ def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# needs_access (a just-in-time write grant)
+# ---------------------------------------------------------------------------
+
+
+def test_needs_access_is_a_valid_block_kind() -> None:
+    """The kernel accepts the kind instead of raising ``ValueError``."""
+    assert "needs_access" in kb.VALID_BLOCK_KINDS
+    assert kb.NON_RECURRING_BLOCK_KINDS == frozenset({"needs_access"})
+
+
+def test_the_cli_parser_accepts_the_needs_access_kind() -> None:
+    """``hermes kanban block <id> ... --kind needs_access`` parses.
+
+    argparse refuses an unknown ``--kind`` choice with a usage error, so
+    parsing the real command line is the proof that the CLI accepts it.
+    """
+    from hermes_cli.kanban_parser import build_parser
+
+    wrap = argparse.ArgumentParser(prog="/kanban-wrap", add_help=False)
+    build_parser(wrap.add_subparsers(dest="_top"))
+    args = wrap.parse_args(
+        ["kanban", "block", "t_example", "NEEDS-ACCESS: write on X, 2 h",
+         "--kind", "needs_access"]
+    )
+    assert args.kind == "needs_access"
+    assert args.reason == ["NEEDS-ACCESS: write on X, 2 h"]
+
+
+def test_blocking_with_needs_access_parks_for_a_human(kanban_home: Path) -> None:
+    """The card lands in the same human bucket ``capability`` produces."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        assert kb.block_task(conn, tid, reason="NEEDS-ACCESS: write on X, 2 h", kind="needs_access")
+        parked = kb.get_task(conn, tid)
+        assert (parked.status, parked.block_kind) == ("blocked", "needs_access")
+        events = [e for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+        assert events, "expected a blocked event"
+        payload = events[-1].payload or {}
+        assert payload.get("kind") == "needs_access"
+        # The reason prefix stays the searchable marker in the reason.
+        assert "NEEDS-ACCESS" in payload.get("reason", "")
+
+
+def test_blocking_with_needs_access_says_so_on_the_cli(
+    kanban_home: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``hermes kanban block ... --kind needs_access`` reports the access request."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        args = argparse.Namespace(
+            task_id=tid, ids=None,
+            reason=["NEEDS-ACCESS:", "write", "on", "X,", "2", "h"],
+            kind="needs_access",
+        )
+        assert kanban_cli._cmd_block(args) == 0
+        out = capsys.readouterr().out
+        assert "needs access" in out
+        assert kb.get_task(conn, tid).status == "blocked"
+
+
+def test_needs_access_repeated_does_not_reach_triage(kanban_home: Path) -> None:
+    """Blocking twice with ``needs_access`` never routes the card to ``triage``.
+
+    This is the whole point of the kind: a worker may legitimately need a
+    SECOND, DIFFERENT write grant later on the same card, and that must not
+    become a human trip.
+    """
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        for _ in range(kb.BLOCK_RECURRENCE_LIMIT + 1):
+            assert kb.block_task(conn, tid, reason="NEEDS-ACCESS: write on X, 2 h", kind="needs_access")
+            parked = kb.get_task(conn, tid)
+            assert parked.status == "blocked"
+            # The recurrence counter does not advance for this kind.
+            assert (parked.block_recurrences or 0) == 0
+            assert kb.unblock_task(conn, tid)
+            _make_running_again(conn, tid)
+        # One more block past the limit: still parked for a human, never triage.
+        assert kb.block_task(conn, tid, reason="NEEDS-ACCESS: write on Y, 1 h", kind="needs_access")
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert not [e for e in kb.list_events(conn, tid) if e.kind == "block_loop_detected"]
+
+
+def test_needs_access_is_released_by_a_deliberate_unblock(kanban_home: Path) -> None:
+    """A human unblock releases the card; the kind does not pin it."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        kb.block_task(conn, tid, reason="NEEDS-ACCESS: write on X, 2 h", kind="needs_access")
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert kb.unblock_task(conn, tid)
+        released = kb.get_task(conn, tid)
+        assert released.status == "ready"
+        # The kind is kept across unblock (like every other kind), but it
+        # still parks — it never counts, so it never escalates.
+        assert released.block_kind == "needs_access"
+        assert kb.block_task(conn, tid, reason="NEEDS-ACCESS: write on Y, 1 h", kind="needs_access")
+        assert kb.get_task(conn, tid).status == "blocked"
+
+
+def test_transient_still_counts_toward_the_breaker(kanban_home: Path) -> None:
+    """``transient`` keeps counting, so a forever-flaky task still escalates."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        kb.block_task(conn, tid, reason="flaky", kind="transient")
+        kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        kb.block_task(conn, tid, reason="flaky", kind="transient")
+        assert kb.get_task(conn, tid).status == "triage"
+        loop = [e for e in kb.list_events(conn, tid) if e.kind == "block_loop_detected"][-1].payload
+        assert loop["recurrences"] == kb.BLOCK_RECURRENCE_LIMIT
+        assert loop["kind"] == "transient"
+
+
+def test_capability_still_counts_toward_the_breaker(kanban_home: Path) -> None:
+    """``capability`` keeps counting — only ``needs_access`` is exempt."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        kb.block_task(conn, tid, reason="wall", kind="capability")
+        kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        kb.block_task(conn, tid, reason="wall", kind="capability")
+        assert kb.get_task(conn, tid).status == "triage"
+
+
