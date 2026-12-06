@@ -20,6 +20,8 @@ forever. The fix gives ``block_task`` a typed ``kind`` and a persistent
 from __future__ import annotations
 
 import argparse
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -321,5 +323,50 @@ def test_capability_still_counts_toward_the_breaker(kanban_home: Path) -> None:
         _make_running_again(conn, tid)
         kb.block_task(conn, tid, reason="wall", kind="capability")
         assert kb.get_task(conn, tid).status == "triage"
+
+
+def test_needs_access_classifying_a_breaker_parked_card_does_not_count(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The classify-in-place path also leaves the counter at 0.
+
+    The failure breaker parks a card ``blocked`` with no kind; a later typed
+    block attaches the kind in place. For ``needs_access`` that must not seed
+    a recurrence, or the very first grant request would already carry the
+    counter the breaker is supposed to own.
+    """
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="ceiling", assignee="worker", max_runtime_seconds=1)
+        kb.claim_task(conn, tid)
+        kbd._set_worker_pid(conn, tid, os.getpid())
+        started = int(time.time()) - 30
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET started_at = ? WHERE id = ?", (started, tid))
+            conn.execute(
+                "UPDATE task_runs SET started_at = ? "
+                "WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
+                (started, tid),
+            )
+        assert tid in kbd.enforce_max_runtime(conn, signal_fn=lambda pid, sig: None)
+        assert kb.get_task(conn, tid).status == "ready"
+        # A second timeout trips the breaker: parked ``blocked`` with no kind.
+        kb.claim_task(conn, tid)
+        kbd._set_worker_pid(conn, tid, os.getpid())
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET started_at = ? WHERE id = ?", (started, tid))
+            conn.execute(
+                "UPDATE task_runs SET started_at = ? "
+                "WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
+                (started, tid),
+            )
+        assert tid in kbd.enforce_max_runtime(conn, signal_fn=lambda pid, sig: None)
+        parked = kb.get_task(conn, tid)
+        assert (parked.status, parked.block_kind) == ("blocked", None)
+
+        assert kb.block_task(conn, tid, reason="NEEDS-ACCESS: write on X, 2 h", kind="needs_access")
+        after = kb.get_task(conn, tid)
+        assert (after.status, after.block_kind) == ("blocked", "needs_access")
+        assert (after.block_recurrences or 0) == 0
 
 
