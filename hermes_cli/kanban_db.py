@@ -108,7 +108,12 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
-VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
+VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient", "needs_access"}
+
+# Kinds that park for a human but NEVER count toward the unblock-loop breaker:
+# a just-in-time write-grant request is not a loop, so it never routes to
+# ``triage`` (see ``_route_block``).
+NON_RECURRING_BLOCK_KINDS = frozenset({"needs_access"})
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
 # Counts unblock recurrences, NOT dispatcher failures (``DEFAULT_FAILURE_LIMIT``).
@@ -873,7 +878,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- BLOCK_RECURRENCE_LIMIT the task is routed to ``triage`` instead of
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
-    -- the amnesia that let the loop run unbounded).
+    -- the amnesia that let the loop run unbounded). Kinds in
+    -- NON_RECURRING_BLOCK_KINDS never count: they stay at 0.
     block_recurrences    INTEGER NOT NULL DEFAULT 0
 );
 
@@ -3130,9 +3136,10 @@ def block_task(
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
     re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
     promote it into a context-free respawn. ``transient`` still counts
-    toward the loop breaker so a forever-flaky task escalates. True on any
-    transition.
-
+    toward the loop breaker so a forever-flaky task escalates.
+    ``kind='needs_access'`` parks for a human like ``capability`` but never
+    counts toward that breaker (see ``NON_RECURRING_BLOCK_KINDS``). True on
+    any transition.
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
     is supplied: ``block_kind``/``block_recurrences`` are set and a ``blocked``
@@ -3159,10 +3166,10 @@ def block_task(
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
             classified = conn.execute(
-                "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
+                "UPDATE tasks SET block_kind = ?, block_recurrences = ? "
                 "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
                 "AND current_run_id IS NULL",
-                (kind, task_id),
+                (kind, 0 if kind in NON_RECURRING_BLOCK_KINDS else 1, task_id),
             ).rowcount
             if classified != 1:
                 return False
@@ -3228,11 +3235,21 @@ def _route_block(
     incoming one means blocked -> unblocked -> re-block for the same cause
     (un-typed None compares equal to a prior un-typed block). At
     ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
+
+    ``needs_access`` is the one exception to the counting rule: it parks for a
+    human exactly like ``capability``, but a just-in-time write-grant request
+    is not a loop — the same card may legitimately need a SECOND, DIFFERENT
+    grant later on, and that must not become a human trip to ``triage``.
     """
     payload = {"reason": reason, "kind": kind, "source_status": source_status}
     if kind == "dependency":
         return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
     recurrences = prev_recurrences + 1 if prev_kind == kind else 1
+    if kind in NON_RECURRING_BLOCK_KINDS:
+        # A grant request is not a loop: this card may legitimately need a
+        # second, different grant later on, so it never counts toward the
+        # breaker and never routes to ``triage``.
+        recurrences = 0
     set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
     payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
     if recurrences >= BLOCK_RECURRENCE_LIMIT:

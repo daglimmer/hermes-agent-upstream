@@ -319,9 +319,11 @@ _SPECS = [
         _arg("--kind", choices=sorted(kb.VALID_BLOCK_KINDS),
              help="Typed block reason. 'dependency' waits in todo (auto-promoted when "
                   "parents finish, no human); 'needs_input'/'capability' go to "
-                  "blocked for a human; 'transient' marks a maybe-flaky failure. "
-                  "Repeated same-kind re-blocks after unblock route the task to "
-                  "triage to break unblock loops. Omit for a generic block."),
+                  "blocked for a human; 'needs_access' (a just-in-time write grant "
+                  "you need) also goes to blocked for a human but never counts "
+                  "toward the unblock-loop breaker; 'transient' marks a maybe-flaky "
+                  "failure. Repeated same-kind re-blocks after unblock route the task "
+                  "to triage to break unblock loops. Omit for a generic block."),
     ], help="Mark one or more tasks blocked"),
     _cmd("schedule", [
         _TASK_ID,
