@@ -210,10 +210,12 @@ def _strip_reply_fallback(body: str) -> str:
 
 
 # Auth errcodes that genuinely require re-authentication (never retried).
+# M_FORBIDDEN is deliberately NOT here: Synapse answers M_FORBIDDEN for a
+# per-room/per-object permission ("User @x not in room"), not for a dead
+# credential, and a revoked token comes back as M_UNKNOWN_TOKEN.
 _MATRIX_PERMANENT_ERRCODES = frozenset({
     "m_unknown_token",
     "m_missing_token",
-    "m_forbidden",
 })
 
 
@@ -231,16 +233,60 @@ def _is_permanent_matrix_auth_error(exc: BaseException) -> bool:
     retried. Deliberately not ``.status``/``.status_code``/``.code``: those
     belong to unrelated exception shapes (aiohttp responses, OS errno) and can
     misclassify on a coincidental integer.
+
+    A bare HTTP status is NOT proof of a dead credential. The Agent Vault proxy
+    answers a refused session with ``403`` and a JSON body that has no Matrix
+    ``errcode``; mautrix surfaces that as an unknown-request error carrying
+    ``http_status=403``, and the old ``status in (401, 403)`` rule read it as
+    "permanent auth" and stopped the sync loop for good — eight seats went
+    deaf on one proxy blip (2026-12-15). Only a homeserver-authenticated
+    signal (a Matrix auth errcode, or a bare 401) stops the loop; every other
+    403 is retried, and a stopped loop always raises the gateway reconnect.
     """
     errcode = getattr(exc, "errcode", None)
-    if isinstance(errcode, str) and errcode.strip().lower() in _MATRIX_PERMANENT_ERRCODES:
-        return True
+    if isinstance(errcode, str) and errcode.strip():
+        # A structured Matrix error is authoritative: either it names a dead
+        # credential (permanent) or it is some other Matrix error (retryable).
+        return errcode.strip().lower() in _MATRIX_PERMANENT_ERRCODES
+    # No errcode: the response did not come from a Matrix homeserver (the
+    # proxy's own 403 body, a plain-text error page, a dropped connection).
+    # A bare 401 is still an auth rejection; a bare 403 is not.
     status = getattr(exc, "http_status", None)
-    return isinstance(status, int) and status in (401, 403)
+    return isinstance(status, int) and status == 401
+
+
+# Matrix errcodes that mean "the E2EE/session state is wrong" — a key-share
+# retry can fix those. Everything else (a proxy 403, a timeout, 5xx, a dropped
+# connection) is a transport fault that sharing keys cannot fix.
+_MATRIX_ENCRYPTION_ERRCODES = frozenset({
+    "m_unknown",
+    "m_unrecognized",
+})
+
+
+def _is_retryable_encryption_failure(exc: BaseException) -> bool:
+    """True only when a key-share retry can plausibly fix this send failure.
+
+    The E2EE retry branch used to catch EVERY exception, so a transport failure
+    (the Agent Vault proxy answering 403, a timeout) was retried through
+    ``share_keys()`` and the retry raised a DIFFERENT error — "Timeout context
+    manager should be used inside a task" — which then became the delivery
+    record and hid the real cause (2026-12-15, Ray's 11:34Z board report). A
+    retry that raises a different error is a second fault, not the same one, so
+    only an encryption/session failure earns the retry.
+    """
+    errcode = getattr(exc, "errcode", None)
+    if isinstance(errcode, str) and errcode.strip():
+        return errcode.strip().lower() in _MATRIX_ENCRYPTION_ERRCODES
+    text = str(exc).lower()
+    return any(marker in text for marker in (
+        "olm", "megolm", "encryption", "device key", "device_key", "key share",
+        "unknown device", "session not found", "no olm session",
+    ))
 
 
 def _split_reply_fallback(body: str) -> tuple[str, str]:
-    """Split ``> quote\\n\\nreply`` into ``(quote_block, reply_text)``; ``("", body)`` when absent.
+    """Split ``> quote\\n\\nreply`` into ``(quote_block, reply_text)``; ``(None, text)`` when absent.
 
     The two halves always concatenate back to *body* verbatim (``quote + reply == body``), so
     callers can transform one half and rebuild the body without disturbing the other. The blank
@@ -1396,7 +1442,8 @@ class MatrixAdapter(BasePlatformAdapter):
                 last_event_id = await self._send_room_message(chat_id, msg_content)
                 logger.info("Matrix: sent event %s to %s", last_event_id, chat_id)
             except Exception as exc:
-                if not (self._encryption and getattr(self._client, "crypto", None)):
+                if not (self._encryption and getattr(self._client, "crypto", None)) \
+                        or not _is_retryable_encryption_failure(exc):
                     logger.error("Matrix: failed to send to %s: %s", chat_id, exc)
                     return SendResult(success=False, error=str(exc))
                 try:  # E2EE error: retry once after sharing keys
@@ -1404,8 +1451,14 @@ class MatrixAdapter(BasePlatformAdapter):
                     last_event_id = await self._send_room_message(chat_id, msg_content)
                     logger.info("Matrix: sent event %s to %s (after key share)", last_event_id, chat_id)
                 except Exception as retry_exc:
-                    logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
-                    return SendResult(success=False, error=str(retry_exc))
+                    # A retry that fails DIFFERENTLY is a second fault, not the same
+                    # one: the original error is what the delivery record must carry,
+                    # or the real cause is lost behind the retry's own failure
+                    # (2026-12-15: "Timeout context manager should be used inside a
+                    # task" hid the proxy's 403 on the cron live lane).
+                    logger.error("Matrix: failed to send to %s after retry: %s (original error: %s)",
+                                 chat_id, retry_exc, exc)
+                    return SendResult(success=False, error=str(exc))
         return SendResult(success=True, message_id=last_event_id)
 
     async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any]) -> str:
@@ -1808,7 +1861,15 @@ class MatrixAdapter(BasePlatformAdapter):
             if audio_metadata:
                 msg_content["org.matrix.msc1767.audio"] = audio_metadata
         self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
-        return await self._send_content_event(room_id, msg_content)
+        result = await self._send_content_event(room_id, msg_content)
+        # The media path had NO success log: only the TEXT path ("send") logs
+        # "Matrix: sent event", so an uploaded attachment was invisible in
+        # gateway.log and a cron round looked like a media-less delivery. Log the
+        # event id here, in the same format, so every m.* event this adapter
+        # posts is provable from the log.
+        if result.success and result.message_id:
+            logger.info("Matrix: sent event %s to %s", result.message_id, room_id)
+        return result
 
     async def _room_needs_encrypted_upload(self, room_id: str) -> bool:
         """E2EE on, Olm machine loaded, and the state store says the room is encrypted."""
@@ -1876,7 +1937,18 @@ class MatrixAdapter(BasePlatformAdapter):
                     return
                 # Detect permanent auth/permission failures. Transient 5xx outages must retry.
                 if _is_permanent_matrix_auth_error(exc):
-                    logger.error("Matrix: permanent auth error, stopping sync: %s", describe_proxy_error(exc, matrix_redaction_proxy(self._proxy_url, self._homeserver)) or exc)
+                    detail = describe_proxy_error(exc, matrix_redaction_proxy(self._proxy_url, self._homeserver)) or exc
+                    logger.error("Matrix: permanent auth error, stopping sync: %s", detail)
+                    # A stopped sync must ALWAYS reach the gateway: the adapter owns the
+                    # reconnect signal, so without this the gateway never learns the
+                    # platform is down and no reconnection watcher starts (2026-12-15:
+                    # eight seats went deaf on one proxy blip). Mirrors the IRC
+                    # adapter's connection-lost path.
+                    self._set_fatal_error(
+                        "matrix_auth",
+                        f"Matrix sync stopped on a permanent auth error: {detail}",
+                        retryable=True)
+                    await self._notify_fatal_error()
                     return
                 logger.warning("Matrix: sync error: %s — retrying in 5s", describe_proxy_error(exc, matrix_redaction_proxy(self._proxy_url, self._homeserver)) or exc)
                 await asyncio.sleep(5)
