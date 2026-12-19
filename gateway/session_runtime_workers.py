@@ -198,6 +198,15 @@ def stop_authority_work(authority):
         if holder and holder[0] is not None:
             request_hard_interrupt(holder[0], 'Profile runtime is stopping')
     for cancel in getattr(authority, '_cron_cancellations', {}).values():
+        # Say WHY the run is being torn down. Without a reason the run falls back to
+        # the legacy "cron fire ownership was lost" wording, which is a lie here and
+        # reads as a job failure the job never caused.
+        from cron.restart_interrupt import REASON
+        if getattr(cancel, 'reason', None) is None:
+            try:
+                cancel.reason = REASON
+            except (AttributeError, TypeError):
+                pass
         cancel.set()
 
 
