@@ -2371,16 +2371,26 @@ def _record_run_outcome(
     job["last_status"] = status or (
         "error" if not success else ("delivery_failed" if delivery_failed else "ok"))
     cancelled = status == "cancelled"  # an operator stop is not a failure
-    job["last_error"] = None if success or cancelled else jobs_error_text.sanitize_persisted_error(error)
+    # A fire lost to a gateway restart is not a failure either: the job did not cause it.
+    interrupted = status == "interrupted_by_restart"
+    if interrupted:
+        # The next round must not have to rediscover the board state from scratch: leave a
+        # marker on the job saying the previous round was cut off mid-flight (the prompt
+        # builder renders it), and clear it once a round completes.
+        job["restart_interrupted_at"] = now
+    elif success:
+        job.pop("restart_interrupted_at", None)
+    job["last_error"] = None if success or cancelled or interrupted else jobs_error_text.sanitize_persisted_error(error)
     if success:
         # Healthy run: drop the alert-once dedup markers so a FUTURE break re-alerts, and clear
         # the forward-failure stamp so it only describes CURRENT auto-fire health.
         job.pop("preflight_alerted", None)
         job.pop("last_fire_error", None)
         job["failure_streak"] = 0
-    elif not cancelled:
+    elif not cancelled and not interrupted:
         # Consecutive agent-failure streak; delivery failures do NOT count
-        # (scheduler._failure_streak_nudge).
+        # (scheduler._failure_streak_nudge). A restart-caused interrupt does NOT count:
+        # the job carries no failure it did not cause.
         job["failure_streak"] = int(job.get("failure_streak") or 0) + 1
         # Sticky last-failure stamp (#118354): the next success resets last_status and
         # failure_streak, which erases the only job-level trace that a run ever failed —
@@ -2461,6 +2471,7 @@ def mark_job_run(
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
+    restart_interrupt: bool = False,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
     and retire the record as a terminal completion when the repeat limit is reached. A manual run
@@ -2483,6 +2494,11 @@ def mark_job_run(
     it on every tick. ``recover_consumed_fire`` lets a scheduled sparse cron recover its
     consumed fire when the provider reopens; manual runs retain the natural schedule
     (cron/quota_hold.py, #89376).
+
+    ``restart_interrupt``: the fire was lost because the gateway restarted, not because the
+    job failed. The outcome is ``interrupted_by_restart`` (no failure streak, no
+    ``last_error``) and the dropped occurrence is re-armed so the round still happens
+    (cron/restart_interrupt.py).
     """
     def apply(jobs, _i, job):
         if execution_id is not None and execution_id in job.get("canonical_completions", []):
@@ -2518,6 +2534,17 @@ def mark_job_run(
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
         else:
             quota_hold.clear_state(job)
+        if restart_interrupt and not is_terminal_job(job):
+            # The fire was lost to a gateway restart: re-arm it so the round still happens
+            # once the gateway is back (cron/restart_interrupt.py).
+            from cron.restart_interrupt import plan_refire
+            plan_refire(job, now)
+        else:
+            # A round that reached the model (any outcome) resets the re-fire ladder: the job
+            # is running again, so the next restart starts from a clean allowance instead of
+            # inheriting the rungs of old restarts.
+            from cron.restart_interrupt import clear_state as clear_restart_state
+            clear_restart_state(job)
         # A run rewrites all jobs, including legacy failure stamps on idle siblings.
         for stored_job in jobs:
             jobs_error_text.scrub_retained_stamps(stored_job)
@@ -3053,7 +3080,9 @@ def _reanchor_stale_cron(d: _DueJob) -> bool:
     if stale_class == STALE_CRON_EXPR_EDIT:
         from cron.quota_hold import is_recovery_fire
         from cron.unreachable_retry import is_retry_fire
-        if is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run):
+        from cron.restart_interrupt import is_refire_fire
+        if (is_recovery_fire(d.job, d.next_run) or is_retry_fire(d.job, d.next_run)
+                or is_refire_fire(d.job, d.next_run)):
             logger.info(
                 "cron.off_lattice_fire job='%s' id=%s expr=%r at=%s",
                 d.label, d.job.get("id"), d.schedule.get("expr"), d.next_run)

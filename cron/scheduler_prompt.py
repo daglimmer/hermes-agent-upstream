@@ -360,6 +360,18 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
+    # A round cut off by a gateway restart: the next round must not have to rediscover the
+    # board state from scratch, so it is told the previous round never finished.
+    interrupted_at = job.get("restart_interrupted_at")
+    if interrupted_at:
+        prompt = (
+            "## Previous round was interrupted\n"
+            f"The previous scheduled round of this job was cut off by a gateway restart at "
+            f"{interrupted_at}. It may have left work half-done: check what it already did "
+            "before repeating it, and do not assume the round finished.\n\n"
+        ) + prompt
+        has_injected_data = True
+
     prompt = _CRON_HINT + _run_time_line(job) + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:

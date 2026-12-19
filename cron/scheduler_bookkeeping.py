@@ -74,6 +74,16 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     if is_retry_run(job):
         # A re-run of an occurrence that already counted: must not spend another repeat slot.
         mark_kwargs["ladder_rung"] = True
+    from cron.restart_interrupt import is_refire_run, is_restart_interrupt
+    if is_refire_run(job):
+        # The re-armed fire re-runs the occurrence the restart consumed: one repeat slot.
+        mark_kwargs["ladder_rung"] = True
+    if d.error and is_restart_interrupt(d.error):
+        # The fire was dropped by a gateway restart, not by the job. Distinct outcome:
+        # no failure streak, no last_error, no failure ping — and the occurrence is
+        # re-armed so the round still happens once the gateway is back.
+        mark_kwargs["status"] = "interrupted_by_restart"
+        mark_kwargs["restart_interrupt"] = True
     _hold_s = job.pop("_quota_hold_seconds", None)
     if not d.success and _hold_s:
         # Provider window closed for a known duration: park past it (cron/quota_hold.py, #89376).

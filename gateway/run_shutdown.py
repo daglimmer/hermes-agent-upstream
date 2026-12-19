@@ -1713,7 +1713,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         so running the sweep inline would monopolize the gateway event loop (#116327).
         Offloaded with ``asyncio.to_thread`` — the loop's default executor, deliberately NOT
         the gateway-owned ``self._executor``, which ``_stop_quiesce_and_close_session_dbs``
-        drains right after this phase. Phase order is preserved: callers await this before
+        drains right after this phase. Phase order is preserved; callers await this before
         cron notices / adapter teardown. If the surrounding stop task is cancelled while the
         worker runs, the thread is left to finish on its own; the thread-based shutdown
         watchdog remains the hard backstop.
