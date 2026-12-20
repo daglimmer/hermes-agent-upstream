@@ -154,3 +154,50 @@ def missing_model_detail(profile, home):
     root = profile_root_for_env_home(str(home), Path(home))
     return (f"No model configured for profile {profile}; pin one on this card with `hermes kanban set-model`, "
             f"or run `hermes -p {profile} model` with HERMES_HOME={root}")
+
+
+def refuse_unloadable_skills(task, workspace: str, board: str | None) -> None:
+    """Raise (the caller records ``spawn_failed``) when a skill the card pins cannot be loaded in the
+    assignee's seat, with the reason in the task's worker log.
+
+    The owner's own preload (``gateway/session_kanban.py``) raises ``kanban_skills_unavailable`` when a
+    pinned skill loads NOTHING: the managed worker dies before its first turn, and the crash is booked
+    as an infrastructure failure, so the card never spends its retry budget and the dispatcher
+    re-spawns it every cooldown forever (39 crashed runs on t_6b8fd394). Refusing BEFORE a worker
+    exists keeps the card's own budget and names the skill that cannot load.
+
+    The predicate mirrors the owner's: only a pin that loads NOTHING is refused (a partly-loadable pin
+    runs with what it has). A scope where skills are off, or a pin that names a plugin (``ns:skill``,
+    resolved through the registry the dispatcher may not share with the owner), is left to the owner.
+    """
+    from hermes_cli import kanban_db_dispatch as dispatch
+    from hermes_cli.kanban_worker_log import open_task_worker_log
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+
+    pinned = [str(name).strip() for name in (task.skills or ()) if str(name).strip()]
+    if not pinned or any(':' in name for name in pinned):
+        return  # nothing pinned, or a plugin pin the owner alone resolves
+    profile = normalize_profile_name(task.assignee)
+    try:
+        home = resolve_profile_env(profile)
+    except FileNotFoundError:
+        return  # no profile dir: the worker client resolves it (and refuses) itself
+    try:
+        with dispatch._worker_profile_scope(home):  # the seat's own skills dir, as the owner sees it
+            from agent.skill_commands import _skills_off, build_preloaded_skills_prompt
+            if _skills_off():
+                return  # skills are off in this scope: absent and off are indistinguishable, the owner decides
+            _, loaded, missing = build_preloaded_skills_prompt(pinned, task_id=None)
+    except Exception:  # health: allow BLE001 -- an unreadable skill dir included: the owner decides; logged
+        logger.debug("kanban skill preflight for %s skipped", task.id, exc_info=True)
+        return
+    if not missing or loaded:
+        return  # the owner's preload accepts this pin
+    # A refusal spends the retry budget; once it blocks the card, re-pinning alone does not re-run it.
+    unblock = f"hermes kanban{f' --board {board}' if board else ''} unblock {task.id}"  # from any current board
+    message = (f"Skill {', '.join(missing)} cannot be loaded for profile {profile}; "
+               f"pin a skill that profile has, or assign the card to a profile that has it; "
+               f"then `{unblock}` if it was blocked")
+    with open_task_worker_log(task, board) as log:
+        log.write(f"Kanban worker refused: {message}\n".encode())
+    raise RuntimeError(message)

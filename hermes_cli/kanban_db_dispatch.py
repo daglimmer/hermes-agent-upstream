@@ -2741,8 +2741,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     """
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
-    from hermes_cli.kanban_worker_preflight import refuse_unresolved_model
+    from hermes_cli.kanban_worker_preflight import refuse_unresolved_model, refuse_unloadable_skills
     refuse_unresolved_model(task, workspace, board)  # raises before a worker exists when no model can
+    refuse_unloadable_skills(task, workspace, board)  # raises before a worker exists when a pinned skill cannot load
 
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 
