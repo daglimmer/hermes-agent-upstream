@@ -359,9 +359,11 @@ export const en: KanbanMessages = {
       ? 'The worker asked for human input.'
       : kind === 'capability'
         ? 'The worker hit a capability wall it cannot get past.'
-        : kind === 'transient'
-          ? 'The worker failed on a transient error.'
-          : 'The worker reported a dependency it must wait on.',
+        : kind === 'needs_access'
+          ? 'The worker needs a write grant it does not hold.'
+          : kind === 'transient'
+            ? 'The worker failed on a transient error.'
+            : 'The worker reported a dependency it must wait on.',
   blockReason: 'Block kind',
   blockRecurrences: 'Block recurrences',
   blockRecurrencesTip: 'Times this task re-blocked for the same reason after a human unblock.',
@@ -590,9 +592,11 @@ const ja: KanbanMessages = {
       ? 'ワーカーが人間の入力を求めています。'
       : kind === 'capability'
         ? 'ワーカーが越えられない能力の壁に当たりました。'
-        : kind === 'transient'
-          ? 'ワーカーが一時的なエラーで失敗しました。'
-          : 'ワーカーが待機すべき依存関係を報告しました。',
+        : kind === 'needs_access'
+          ? 'ワーカーが保有していない書き込み権限を求めています。'
+          : kind === 'transient'
+            ? 'ワーカーが一時的なエラーで失敗しました。'
+            : 'ワーカーが待機すべき依存関係を報告しました。',
   blockReason: 'ブロック種別',
   blockRecurrences: 'ブロック回数',
   blockRecurrencesTip: '人間がブロック解除した後、同じ理由で再ブロックされた回数。',
@@ -820,9 +824,11 @@ const zh: KanbanMessages = {
       ? '工作单元正在等待人工输入。'
       : kind === 'capability'
         ? '工作单元遇到了无法逾越的能力限制。'
-        : kind === 'transient'
-          ? '工作单元因临时性错误失败。'
-          : '工作单元报告了需要等待的依赖。',
+        : kind === 'needs_access'
+          ? '工作单元需要它并不持有的写入授权。'
+          : kind === 'transient'
+            ? '工作单元因临时性错误失败。'
+            : '工作单元报告了需要等待的依赖。',
   blockReason: '阻塞类型',
   blockRecurrences: '阻塞次数',
   blockRecurrencesTip: '人工解除阻塞后，该任务因同一原因再次阻塞的次数。',
@@ -1048,9 +1054,11 @@ const zhHant: KanbanMessages = {
       ? '工作單元正在等待人工輸入。'
       : kind === 'capability'
         ? '工作單元遇到了無法跨越的能力限制。'
-        : kind === 'transient'
-          ? '工作單元因暫時性錯誤失敗。'
-          : '工作單元回報了需要等待的相依關係。',
+        : kind === 'needs_access'
+          ? '工作單元需要它並不持有的寫入授權。'
+          : kind === 'transient'
+            ? '工作單元因暫時性錯誤失敗。'
+            : '工作單元回報了需要等待的相依關係。',
   blockReason: '封鎖類型',
   blockRecurrences: '封鎖次數',
   blockRecurrencesTip: '人工解除封鎖後，該任務因同一原因再次封鎖的次數。',
