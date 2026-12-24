@@ -292,6 +292,29 @@ DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 60 * 60
 # under memory.high, SIGKILL pending): releasing now would spawn a duplicate.
 RECLAIM_DEFER_GRACE_SECONDS = 120
 
+# The runtime ceiling every card gets when none was asked for. A card created
+# without ``--max-runtime`` stores this, and the dispatcher applies the same
+# number to a card whose stored ceiling is NULL, so a NULL row and a 5400 row
+# behave identically (one number, one meaning). 5400s is the estate's 90-minute
+# card limit.
+DEFAULT_MAX_RUNTIME_SECONDS = 5400
+
+# Tri-state marker for ``edit_task``: the caller did not name the ceiling
+# (leave the column alone) vs. named NULL (clear it back).
+UNSET_MAX_RUNTIME: Any = object()
+
+
+def effective_max_runtime_seconds(value: Optional[int]) -> int:
+    """The ceiling the dispatcher actually enforces for a card.
+
+    A stored NULL is not "unlimited": it means the default. One number, one
+    meaning, so a card with no stored ceiling and a card with 5400 behave the
+    same. A stored 0 is left alone (it already means "no time at all").
+    """
+    if value is None:
+        return DEFAULT_MAX_RUNTIME_SECONDS
+    return int(value)
+
 
 def _resolve_claim_ttl_seconds(ttl_seconds: Optional[int] = None) -> int:
     """Explicit ``ttl_seconds`` > ``HERMES_KANBAN_CLAIM_TTL_SECONDS`` > default."""
@@ -1274,7 +1297,13 @@ def create_task(
                         task_id, title.strip(), body, assignee, task_status, priority,
                         created_by, now, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
-                        _opt_int(max_runtime_seconds),
+                        # A card created without an explicit ceiling stores the
+                        # default, so the column is never a silent "unlimited".
+                        # The dispatcher applies the same number to a legacy NULL
+                        # row, so NULL and 5400 behave identically.
+                        _opt_int(max_runtime_seconds
+                                 if max_runtime_seconds is not None
+                                 else DEFAULT_MAX_RUNTIME_SECONDS),
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
@@ -2156,7 +2185,12 @@ def _claim_and_open_run(
         """,
         (
             task_id, trow["assignee"] if trow else None, trow["current_step_key"] if trow else None,
-            lock, expires, trow["max_runtime_seconds"] if trow else None, now,
+            lock, expires,
+            # The run carries the ceiling the dispatcher will enforce for this
+            # attempt: a task with no stored ceiling gets the default, so a
+            # NULL task row and a 5400 task row behave identically.
+            effective_max_runtime_seconds(trow["max_runtime_seconds"]) if trow else None,
+            now,
         ),
     )
     run_id = run_cur.lastrowid
@@ -3050,12 +3084,20 @@ def edit_task(
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
     metadata: Optional[dict] = None, board: Optional[str] = None,
+    max_runtime_seconds: Any = UNSET_MAX_RUNTIME,
 ) -> bool:
-    """Edit task fields, optionally backfilling a completed task's result."""
+    """Edit task fields, optionally backfilling a completed task's result.
+
+    ``max_runtime_seconds`` is tri-state: ``UNSET_MAX_RUNTIME`` (the default)
+    leaves the ceiling alone, an int stores that ceiling, and ``None`` clears
+    it back to NULL (which the dispatcher then treats as the default).
+    """
     changed_fields = [
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
     ]
+    if max_runtime_seconds is not UNSET_MAX_RUNTIME:
+        changed_fields.append("max_runtime_seconds")
     with write_txn(conn):
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
@@ -3066,6 +3108,9 @@ def edit_task(
             if value is not None:
                 assignments.append(f"{field} = ?")
                 params.append(value)
+        if max_runtime_seconds is not UNSET_MAX_RUNTIME:
+            assignments.append("max_runtime_seconds = ?")
+            params.append(None if max_runtime_seconds is None else int(max_runtime_seconds))
         if result is not None:
             assignments.append("result = ?")
             params.append(result)

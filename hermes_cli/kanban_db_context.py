@@ -100,6 +100,17 @@ def _ctx_header(lines: list[str], task: Task) -> None:
         lines.append(f"Max runtime: {task.max_runtime_seconds}s")
         if effective_terminal_timeout:
             lines.append(f"Terminal timeout: {effective_terminal_timeout}s")
+    else:
+        # A NULL ceiling is not "unlimited": it is the default ceiling the
+        # dispatcher enforces. Tell the worker the budget it actually has.
+        ceiling = _kb.effective_max_runtime_seconds(task.max_runtime_seconds)
+        terminal_timeout = _kb._worker_terminal_timeout_env(
+            ceiling, os.environ.get("TERMINAL_TIMEOUT"),
+        )
+        effective_terminal_timeout = terminal_timeout or os.environ.get("TERMINAL_TIMEOUT")
+        lines.append(f"Max runtime: {ceiling}s (default)")
+        if effective_terminal_timeout:
+            lines.append(f"Terminal timeout: {effective_terminal_timeout}s")
     if task.branch_name:
         lines.append(f"Branch:   {task.branch_name}")
     lines.append("")

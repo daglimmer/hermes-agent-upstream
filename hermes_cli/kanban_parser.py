@@ -310,6 +310,11 @@ _SPECS = [
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),
         _arg("--result", help="Backfilled task result text for a done task"),
+        _arg("--max-runtime",
+             help="Replace the task's runtime ceiling. Accepts seconds (5400) or durations "
+                  "(90s, 90m, 2h, 1d) — the same spelling `create` takes. Use "
+                  "`--max-runtime 0` to clear a stored ceiling back to the default. "
+                  "Omit the flag to leave the ceiling exactly as it is."),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
     _cmd("block", [
