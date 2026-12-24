@@ -224,6 +224,40 @@ def _status_platform_key_allowed(key: object, configured: set[str] | None) -> bo
     return configured is None or key in configured
 
 
+def _record_writer_identity(runtime: Any) -> Optional[tuple]:
+    """``(pid, start_time)`` of the process that wrote this runtime record, or None.
+
+    The runtime record is written by the gateway that owns it, so its own ``pid``/
+    ``start_time`` ARE that writer's identity — the same pair every platform entry in it is
+    stamped with (``gateway.status.write_runtime_status`` stamps both from one record).
+    """
+    if not isinstance(runtime, dict):
+        return None
+    pid, start_time = runtime.get("pid"), runtime.get("start_time")
+    if not isinstance(pid, int) or not isinstance(start_time, int):
+        return None
+    return (pid, start_time)
+
+
+def _runtime_owned_connected_platform(value: Any, owner_identity: Optional[tuple]) -> bool:
+    """Whether a runtime platform entry belongs to the record's OWN current writer and is up.
+
+    The config allow-list is a static view of the profile's config, so it can miss a platform
+    the profile's live gateway really runs: a standalone profile's own ``api_server`` is not
+    a shared-listener mirror, so ``gateway.config_env._enable_from_env`` never enables it and
+    the allow-list drops it — while the gateway runs it and reports it connected. The runtime
+    record is the truth: an entry stamped with the record's own writer identity was written by
+    THIS gateway, and ``connected`` says the adapter is up right now. An entry left behind by
+    an earlier process keeps the old writer stamps and stays dropped, so a stale map cannot
+    publish a dead platform.
+    """
+    if owner_identity is None or not isinstance(value, dict):
+        return False
+    if value.get("state") != "connected":
+        return False
+    return (value.get("writer_pid"), value.get("writer_start_time")) == owner_identity
+
+
 # Per-entry writer-identity stamps (added by gateway.status.write_runtime_status for the
 # aggregation ownership check) are process recon — the same class of detail as the
 # auth-gated top-level ``gateway_pid`` — and must not project onto the public endpoint.
@@ -288,15 +322,25 @@ def _bounded_health_probe():
 
 
 def _project_gateway_platforms(gateway_platforms: dict, configured: set[str] | None,
-                               gateway_running: bool, gateway_state) -> dict:
+                               gateway_running: bool, gateway_state,
+                               runtime: Optional[dict] = None) -> dict:
     """Public projection of a runtime's platform map (see ``_status_platform_key_allowed``
     for the key rules). A cleanly stopped gateway's platform states are stale noise and are
     cleared so a dead process can't report "connected"; a startup_failed gateway's FATAL
     entries are the diagnosis (credential collisions, auth failures) that the single
     exit_reason string can't express, so they are kept — upstream writer-identity/freshness
-    filtering already dropped other processes' entries."""
+    filtering already dropped other processes' entries.
+
+    A plain platform key the config allow-list does not know about still survives when the
+    record's OWN writer reports it connected (see ``_runtime_owned_connected_platform``):
+    the config is a static view of the profile, the runtime record is what the profile
+    actually runs. Namespaced ``<profile>:<platform>`` keys stay grammar-gated.
+    """
+    owner_identity = _record_writer_identity(runtime)
     platforms = {key: _public_platform_entry(value) for key, value in gateway_platforms.items()
-                 if _status_platform_key_allowed(key, configured)}
+                 if _status_platform_key_allowed(key, configured)
+                 or (isinstance(key, str) and ":" not in key
+                     and _runtime_owned_connected_platform(value, owner_identity))}
     if gateway_running:
         return platforms
     if gateway_state == "startup_failed":
@@ -381,7 +425,8 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
             # as ``hermes gateway status`` so the sidebar strip and the CLI agree.
             gateway_heartbeat_stale_s = runtime_status_heartbeat_age_s(runtime)
         gateway_platforms = _project_gateway_platforms(
-            runtime.get("platforms") or {}, configured, gateway_running, gateway_state)
+            runtime.get("platforms") or {}, configured, gateway_running, gateway_state,
+            runtime=runtime)
         gateway_exit_reason = None if gateway_state == "stopped" else runtime.get("exit_reason")
         # Contract: gateway_updated_at is RFC3339 string | null, never a number. ``runtime``
         # may be the local gateway_state.json (legacy gateways wrote epoch floats; hand
