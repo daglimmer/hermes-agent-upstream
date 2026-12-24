@@ -660,7 +660,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         "       t.max_runtime_seconds, t.claim_lock "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
-        "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
+        "WHERE t.status = 'running' "
         "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
         "  AND t.worker_pid IS NOT NULL"
     ).fetchall()
@@ -674,7 +674,9 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # Runtime is per attempt: ``tasks.started_at`` records the FIRST start,
         # so retries must be measured from the active task_runs row.
         elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never kill
-        limit = int(row["max_runtime_seconds"])
+        # A NULL ceiling is not "unbounded": it is the default ceiling, so a card
+        # created without ``--max-runtime`` is capped like any other.
+        limit = _kb.effective_max_runtime_seconds(row["max_runtime_seconds"])
         if elapsed < limit:
             continue
 
@@ -2823,7 +2825,11 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         if task.goal_max_turns is not None:
             env["HERMES_KANBAN_GOAL_MAX_TURNS"] = str(int(task.goal_max_turns))
     for var in ("TERMINAL_TIMEOUT", "TERMINAL_MAX_FOREGROUND_TIMEOUT"):
-        override = _worker_terminal_timeout_env(task.max_runtime_seconds, env.get(var))
+        # A task with no stored ceiling is capped at the default, so it gets the
+        # same raised terminal timeout as a card that asked for it explicitly.
+        override = _worker_terminal_timeout_env(
+            _kb.effective_max_runtime_seconds(task.max_runtime_seconds), env.get(var),
+        )
         if override is not None:
             env[var] = override
     # Pin the board DB + workspaces root so the worker's kanban paths still

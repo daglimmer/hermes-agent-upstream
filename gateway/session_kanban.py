@@ -184,8 +184,14 @@ def bind_worker_context(frame):
     if context['goal_mode']:
         env['HERMES_KANBAN_GOAL_MODE'] = '1'
     from hermes_cli.kanban_db_dispatch import _worker_terminal_timeout_env
+    from hermes_cli import kanban_db as kb
     for key in ('TERMINAL_TIMEOUT', 'TERMINAL_MAX_FOREGROUND_TIMEOUT'):
-        value = _worker_terminal_timeout_env(context['max_runtime_seconds'], os.environ.get(key))
+        # A card with no stored ceiling is capped at the default, so it gets the
+        # same raised terminal timeout as one that named the ceiling itself.
+        value = _worker_terminal_timeout_env(
+            kb.effective_max_runtime_seconds(context['max_runtime_seconds']),
+            os.environ.get(key),
+        )
         if value:
             env[key] = value
     from hermes_cli.kanban_db_connect import connect_closing
