@@ -83,7 +83,10 @@ def test_kanban_show_json_includes_runtime_limit(kanban_home):
     uncapped = json.loads(kc.run_slash(f"show {uncapped_id} --json"))
 
     assert bounded["task"]["max_runtime_seconds"] == 2700
-    assert uncapped["task"]["max_runtime_seconds"] is None
+    # A card created without a ceiling carries the DEFAULT one: a NULL column
+    # used to read as "unlimited", which is how cards ran past 90 minutes with
+    # nothing able to stop them.
+    assert uncapped["task"]["max_runtime_seconds"] == kb.DEFAULT_MAX_RUNTIME_SECONDS
 
 
 def test_kanban_show_text_renders_graph_with_open_connection(kanban_home):
