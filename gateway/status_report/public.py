@@ -89,8 +89,20 @@ def merge_profile_gateway_platforms(
     return merged
 
 
+def _runtime_owned_connected(key: Any, value: Any, runtime: Any) -> bool:
+    """A plain platform the config allow-list does not know, but which THIS record's own live
+    writer reports connected (a standalone profile's own ``api_server``): the runtime is the truth.
+    An entry from an earlier process carries other writer stamps and stays dropped."""
+    if not (isinstance(key, str) and ":" not in key and isinstance(value, dict) and isinstance(runtime, dict)):
+        return False
+    owner = (runtime.get("pid"), runtime.get("start_time"))
+    return (all(isinstance(v, int) for v in owner) and value.get("state") == "connected"
+            and (value.get("writer_pid"), value.get("writer_start_time")) == owner)
+
+
 def project_gateway_platforms(
     gateway_platforms: dict, configured: set[str] | None, gateway_running: bool, gateway_state: Any,
+    runtime: Any = None,
 ) -> dict:
     """Public projection of a runtime's platform map (see ``status_platform_key_allowed``
     for the key rules). A cleanly stopped gateway's platform states are stale noise and are
@@ -99,7 +111,7 @@ def project_gateway_platforms(
     exit_reason string can't express, so they are kept — upstream writer-identity/freshness
     filtering already dropped other processes' entries."""
     platforms = {key: strip_private_platform_entry_keys(value) for key, value in gateway_platforms.items()
-                 if status_platform_key_allowed(key, configured)}
+                 if status_platform_key_allowed(key, configured) or _runtime_owned_connected(key, value, runtime)}
     if gateway_running:
         return platforms
     if gateway_state == "startup_failed":
