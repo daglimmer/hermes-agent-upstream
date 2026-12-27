@@ -951,10 +951,27 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
+    raw_max_runtime = getattr(args, "max_runtime", None)
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
-    if all(value is None for value in (title, body, priority, result)):
-        return _err("kanban edit: provide --title, --body, --priority, or --result", 2)
+    # The ceiling is tri-state: absent -> leave the column alone, a duration ->
+    # store it, "0" -> clear it back to NULL (the default the dispatcher
+    # applies). Without this, an edit that names no other field would have
+    # nothing to do.
+    if raw_max_runtime is None:
+        max_runtime = kb.UNSET_MAX_RUNTIME
+        max_runtime_given = False
+    else:
+        try:
+            parsed = _parse_duration(raw_max_runtime)
+        except ValueError as exc:
+            return _err(f"kanban edit: --max-runtime: {exc}", 2)
+        max_runtime = None if parsed == 0 else parsed
+        max_runtime_given = True
+    if all(value is None for value in (title, body, priority, result)) and not max_runtime_given:
+        return _err(
+            "kanban edit: provide --title, --body, --priority, --result, or --max-runtime", 2,
+        )
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
@@ -962,6 +979,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         ok = kb.edit_task(
             conn, args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
+            max_runtime_seconds=max_runtime,
         )
     return _ok_or_err(
         ok,
