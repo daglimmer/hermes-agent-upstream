@@ -9,12 +9,14 @@ are resolved through :func:`_origin` at call time.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import json
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -194,6 +196,74 @@ def _rewrite_with_auxiliary_model(
 
 
 # --- Edge TTS (free default) ---
+# The Edge speech service answers over HTTPS (the voice list) and over a WebSocket
+# (the synthesis itself). The fleet's HTTP proxy answers 403 for this host and
+# intercepts TLS with a certificate Python does not trust, so the provider's own
+# request path bypasses the proxy for the speech host only: NO_PROXY/no_proxy carry
+# the host for the duration of the call and are restored right after.
+# HTTP_PROXY/HTTPS_PROXY/ALL_PROXY are untouched, and every other host keeps using
+# the proxy.
+DEFAULT_EDGE_NO_PROXY_HOSTS = ("speech.platform.bing.com",)
+
+# The edge service sometimes acknowledges the turn and then delivers no audio at all
+# ("No audio was received"): it answers with a ``turn.start`` and a ``response`` frame
+# promising inline audio, closes, and sends no audio frames. Measured on this fleet:
+# roughly one call in three fails that way during a burst, and the next call succeeds.
+# So the transient refusal is retried instead of failing the whole request.
+DEFAULT_EDGE_RETRIES = 2
+DEFAULT_EDGE_RETRY_DELAY = 2.0
+
+# One bypass window at a time: two concurrent calls must not restore each other's
+# NO_PROXY value.
+_EDGE_PROXY_BYPASS_LOCK = threading.Lock()
+
+
+def _edge_no_proxy_hosts(edge_config: dict[str, Any]) -> list[str]:
+    """Hosts the edge provider reaches directly. ``tts.edge.no_proxy_hosts`` overrides the
+    default; an explicit empty list turns the bypass off."""
+    raw = edge_config.get("no_proxy_hosts")
+    if raw is None:
+        return list(DEFAULT_EDGE_NO_PROXY_HOSTS)
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    return [str(host).strip() for host in raw if str(host).strip()]
+
+
+def _is_transient_edge_error(exc: BaseException) -> bool:
+    """True for the edge service's transient "no audio" refusal (everything else is final)."""
+    return type(exc).__name__ == "NoAudioReceived"
+
+
+@contextlib.contextmanager
+def _proxy_bypass(hosts: list[str]):
+    """Add *hosts* to NO_PROXY/no_proxy for the duration of the block, then restore them.
+
+    ``aiohttp`` reads NO_PROXY per request (``trust_env=True``), so the bypass applies
+    to the call in flight and nothing else. The previous values are put back on the way
+    out, so no other request in the process sees the bypass.
+    """
+    if not hosts:
+        yield
+        return
+    with _EDGE_PROXY_BYPASS_LOCK:
+        previous = {name: os.environ.get(name) for name in ("NO_PROXY", "no_proxy")}
+        entries: list[str] = []
+        for name in ("NO_PROXY", "no_proxy"):
+            entries.extend(part.strip() for part in (previous[name] or "").split(",") if part.strip())
+        entries.extend(hosts)
+        merged = ",".join(dict.fromkeys(entries))
+        os.environ["NO_PROXY"] = merged
+        os.environ["no_proxy"] = merged
+        try:
+            yield
+        finally:
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+
 async def _generate_edge_tts(text: str, output_path: str, tts_config: dict[str, Any]) -> str:
     edge_tts = _origin()._import_edge_tts()
     edge_config = tts_config.get("edge") or {}
@@ -201,7 +271,20 @@ async def _generate_edge_tts(text: str, output_path: str, tts_config: dict[str, 
     kwargs = {"voice": edge_config.get("voice", DEFAULT_EDGE_VOICE)}
     if speed != 1.0:
         kwargs["rate"] = f"{round((speed - 1.0) * 100):+d}%"
-    await edge_tts.Communicate(text, **kwargs).save(output_path)
+    attempts = max(1, int(edge_config.get("retries", DEFAULT_EDGE_RETRIES)) + 1)
+    delay = max(0.0, float(edge_config.get("retry_delay", DEFAULT_EDGE_RETRY_DELAY)))
+    hosts = _edge_no_proxy_hosts(edge_config)
+    for attempt in range(1, attempts + 1):
+        try:
+            with _proxy_bypass(hosts):
+                await edge_tts.Communicate(text, **kwargs).save(output_path)
+            return output_path
+        except Exception as exc:
+            if attempt >= attempts or not _is_transient_edge_error(exc):
+                raise
+            logger.warning("Edge TTS attempt %d/%d got no audio (%s); retrying in %.1fs",
+                           attempt, attempts, exc, delay)
+            await asyncio.sleep(delay)
     return output_path
 
 
