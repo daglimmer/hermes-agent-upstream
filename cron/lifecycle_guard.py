@@ -384,6 +384,172 @@ def _contains_launchctl_gateway_lifecycle(normalized_text: str) -> bool:
     )
 
 
+# --- Branch C2: systemctl ops whose UNIT OPERAND names a gateway unit indirectly ------------
+#
+# Branch C needs the gateway label LITERALLY next to the verb, on one line. A script that
+# builds the unit name first -- `unit="$(basename "$gw")"` over a `hermes-gateway-*.service`
+# glob, then `systemctl --user restart "$unit"` -- keeps the label off the verb's line, so
+# Branch C never sees it. That is the shape that restarted all ten fleet gateway units from
+# one rehearsal script (t_d5f8424d).
+#
+# Here the operand is RESOLVED against the bindings of the SAME text (assignments and
+# `for NAME in ...` heads, transitively). The command is refused only when the resolution
+# proves the operand names a Hermes gateway unit -- the gateway label survives it. An operand
+# that resolves to another unit, or that does not resolve at all, stays allowed: the guard
+# refuses what it can PROVE, never what it guesses.
+_SYSTEMCTL_LIFECYCLE_COMMAND_RE = re.compile(
+    r"(?i)\bsystemctl\b(?:[ \t]+-\S+)*[ \t]+(?:restart|stop|start)\b(?P<tail>[^\n]*)"
+)
+# Cheap gate: a systemctl lifecycle verb and an indirect operand on one line.
+_SYSTEMCTL_INDIRECT_HINT_RE = re.compile(
+    r"(?i)\bsystemctl\b[^\n]*\b(?:restart|stop|start)\b[^\n]*[$*?{\[]"
+)
+# A variable reference: $name or ${name}. `$(` (command substitution) is not a reference.
+_SHELL_VAR_REF_RE = re.compile(
+    r"\$\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?P<plain>[A-Za-z_][A-Za-z0-9_]*)"
+)
+# `NAME=value` (optionally prefixed by export/local/readonly/declare) binds NAME for the rest
+# of the text; a `for NAME in ITEMS;` head binds NAME to every item of ITEMS.
+_SHELL_ASSIGNMENT_RE = re.compile(
+    r"(?m)^[ \t]*(?:export[ \t]+|local[ \t]+|readonly[ \t]+|declare[ \t]+-\w+[ \t]+)?"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>[^\n]*)$"
+)
+_SHELL_FOR_LOOP_RE = re.compile(
+    r"(?m)^[ \t]*for[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(?P<items>[^\n;]*)"
+)
+# An operand names its unit indirectly when it holds a variable reference or a glob.
+_INDIRECT_UNIT_OPERAND_RE = re.compile(r"[$*?{\[]")
+# A unit NAME -- the last path segment -- that denotes a Hermes gateway unit. The loose label
+# regex would also accept a config path like /etc/hermes-gateway/config, so the shape is
+# checked on the unit filename itself.
+_GATEWAY_UNIT_NAME_RE = re.compile(r"(?i)^hermes[.\-]?gateway(?:[-.][A-Za-z0-9_.@*-]*)?$")
+
+
+def _unquote(value: str) -> str:
+    """Strip one layer of matching shell quotes from *value*."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def _is_gateway_unit_name(value: str) -> bool:
+    """Whether *value* names a Hermes gateway unit (its last path segment does)."""
+    return bool(_GATEWAY_UNIT_NAME_RE.match(_unquote(value).rsplit("/", 1)[-1]))
+
+
+def _shell_var_refs(value: str) -> set[str]:
+    """Variable names *value* references."""
+    return {
+        match.group("braced") or match.group("plain")
+        for match in _SHELL_VAR_REF_RE.finditer(value)
+    }
+
+
+def _gateway_labeled_variables(text: str) -> set[str]:
+    """Variables in *text* whose value can name a Hermes gateway unit.
+
+    A variable is labeled when one of its values carries the gateway label, or when one of its
+    values references a labeled variable. The relation is transitive, so a unit derived from a
+    glob of gateway units (`unit="$(basename "$gw")"` over `hermes-gateway-*.service`) is
+    labeled too.
+    """
+    bindings: dict[str, list[str]] = {}
+    for match in _SHELL_ASSIGNMENT_RE.finditer(text):
+        bindings.setdefault(match.group("name"), []).append(match.group("value"))
+    for match in _SHELL_FOR_LOOP_RE.finditer(text):
+        bindings.setdefault(match.group("name"), []).extend(match.group("items").split())
+    labeled: set[str] = set()
+    growing = True
+    while growing:  # transitive closure; `labeled` only grows, so this terminates
+        growing = False
+        for name, values in bindings.items():
+            if name in labeled:
+                continue
+            for value in values:
+                if _is_gateway_unit_name(value) or _shell_var_refs(value) & labeled:
+                    labeled.add(name)
+                    growing = True
+                    break
+    return labeled
+
+
+def _shell_words(tail: str) -> list[tuple[str, int, int]]:
+    """The whitespace-separated words of a command tail with their offsets, quotes resolved,
+    stopping at the first unquoted `;`, `|` or `&` (the end of this command)."""
+    words: list[tuple[str, int, int]] = []
+    start = 0
+    current = ""
+    in_single = in_double = escape = False
+    for index, ch in enumerate(tail):
+        if escape:
+            current += ch
+            escape = False
+            continue
+        if ch == "\\":
+            escape = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if not in_single and not in_double and ch in ";|&":
+            break
+        if ch.isspace() and not in_single and not in_double:
+            if current:
+                words.append((current, start, index))
+                current = ""
+            continue
+        if not current:
+            start = index
+        current += ch
+    if current:
+        words.append((current, start, len(tail)))
+    return words
+
+
+def _systemctl_unit_operands(tail: str) -> list[tuple[str, int, int]]:
+    """Unit operands of one systemctl lifecycle command, with their offsets in *tail*: the words
+    after the verb, minus the options and the redirection targets (a redirect target is not a
+    unit)."""
+    operands: list[tuple[str, int, int]] = []
+    for word, start, end in _shell_words(tail):
+        if word.startswith("-"):
+            continue
+        if _REDIRECT_OPERATOR_RE.match(word):
+            break
+        operands.append((word, start, end))
+    return operands
+
+
+def _indirect_gateway_unit_span(text: str) -> Optional[str]:
+    """The systemctl command in *text* whose unit operand names a Hermes gateway unit
+    INDIRECTLY -- through a variable or a glob rather than literally next to the verb -- or
+    None when there is none.
+
+    The operand is resolved against the bindings of the SAME text: it names a gateway unit only
+    when the gateway label survives the resolution. An operand that resolves to another unit, or
+    that does not resolve at all, stays allowed -- the guard refuses what it can PROVE, never
+    what it guesses.
+    """
+    if not _SYSTEMCTL_INDIRECT_HINT_RE.search(text):
+        return None
+    labeled: Optional[set[str]] = None
+    for match in _SYSTEMCTL_LIFECYCLE_COMMAND_RE.finditer(text):
+        base = match.start("tail")
+        for operand, start, end in _systemctl_unit_operands(match.group("tail")):
+            if not _INDIRECT_UNIT_OPERAND_RE.search(operand):
+                continue
+            if _HERMES_GATEWAY_LABEL_RE.search(operand):
+                return text[match.start(): base + end]
+            if labeled is None:
+                labeled = _gateway_labeled_variables(text)
+            if _shell_var_refs(operand) & labeled:
+                return text[match.start(): base + end]
+    return None
+
+
 def contains_gateway_lifecycle_command(text: str) -> bool:
     """Return True if *text* contains a gateway lifecycle command pattern.
 
@@ -450,7 +616,13 @@ def contains_gateway_lifecycle_command(text: str) -> bool:
     # "gui/$uid/$label"`), so neither the same-span regex nor same-segment tokenization sees verb and label
     # together. Check "verb anywhere AND label anywhere" instead.
     # Branch E (#113667): killers aimed at the interpreter image itself carry no hermes/gateway token.
-    return _contains_launchctl_gateway_lifecycle(normalized) or contains_host_interpreter_kill(normalized)
+    # Branch C2: a systemctl lifecycle whose unit operand names the gateway unit INDIRECTLY (a
+    # variable or a glob) — the gateway label is resolved through the bindings of the same text.
+    return (
+        _contains_launchctl_gateway_lifecycle(normalized)
+        or contains_host_interpreter_kill(normalized)
+        or _indirect_gateway_unit_span(normalized) is not None
+    )
 
 
 def first_gateway_lifecycle_match(text: str) -> Optional[str]:
@@ -471,7 +643,8 @@ def first_gateway_lifecycle_match(text: str) -> Optional[str]:
             match = _GATEWAY_LIFECYCLE_PATTERN.search(candidate)
             if match:
                 return match.group(0)
-    return None
+    # Branch C2: the indirect (variable/glob) unit names a gateway unit too — quote the command.
+    return _indirect_gateway_unit_span(normalized)
 
 
 # Whole-walk work limits. The per-file cap and depth bound above limit one read, not the walk: a
