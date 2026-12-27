@@ -84,7 +84,7 @@ from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitiz
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.adapter_catch_up import CatchUpRateLimited, MatrixCatchUp, resolve_catch_up_window
 from plugins.platforms.matrix.reactions.redaction import schedule_reaction_redaction
-from plugins.platforms.matrix.adapter_sync import _is_permanent_matrix_auth_error
+from plugins.platforms.matrix.adapter_sync import _is_permanent_matrix_auth_error, _is_retryable_encryption_failure
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
 
 logger = logging.getLogger(__name__)
@@ -1243,7 +1243,8 @@ class MatrixAdapter(BasePlatformAdapter):
                 last_event_id = await self._send_room_message(chat_id, msg_content)
                 logger.info("Matrix: sent event %s to %s", last_event_id, chat_id)
             except Exception as exc:
-                if not (self._encryption and getattr(self._client, "crypto", None)):
+                if not (self._encryption and getattr(self._client, "crypto", None)) \
+                        or not _is_retryable_encryption_failure(exc):
                     logger.error("Matrix: failed to send to %s: %s", chat_id, exc)
                     return SendResult(success=False, error=str(exc))
                 try:  # E2EE error: retry once after sharing keys
@@ -1251,8 +1252,14 @@ class MatrixAdapter(BasePlatformAdapter):
                     last_event_id = await self._send_room_message(chat_id, msg_content)
                     logger.info("Matrix: sent event %s to %s (after key share)", last_event_id, chat_id)
                 except Exception as retry_exc:
-                    logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
-                    return SendResult(success=False, error=str(retry_exc))
+                    # A retry that fails DIFFERENTLY is a second fault, not the same
+                    # one: the original error is what the delivery record must carry,
+                    # or the real cause is lost behind the retry's own failure
+                    # (2026-12-15: "Timeout context manager should be used inside a
+                    # task" hid the proxy's 403 on the cron live lane).
+                    logger.error("Matrix: failed to send to %s after retry: %s (original error: %s)",
+                                 chat_id, retry_exc, exc)
+                    return SendResult(success=False, error=str(exc))
         return SendResult(success=True, message_id=last_event_id)
 
     async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any]) -> str:
@@ -1644,7 +1651,15 @@ class MatrixAdapter(BasePlatformAdapter):
             if audio_metadata:
                 msg_content["org.matrix.msc1767.audio"] = audio_metadata
         self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
-        return await self._send_content_event(room_id, msg_content)
+        result = await self._send_content_event(room_id, msg_content)
+        # The media path had NO success log: only the TEXT path ("send") logs
+        # "Matrix: sent event", so an uploaded attachment was invisible in
+        # gateway.log and a cron round looked like a media-less delivery. Log the
+        # event id here, in the same format, so every m.* event this adapter
+        # posts is provable from the log.
+        if result.success and result.message_id:
+            logger.info("Matrix: sent event %s to %s", result.message_id, room_id)
+        return result
 
     async def _room_needs_encrypted_upload(self, room_id: str) -> bool:
         """E2EE on, Olm machine loaded, and the state store says the room is encrypted."""
@@ -1713,7 +1728,18 @@ class MatrixAdapter(BasePlatformAdapter):
                     return
                 # Detect permanent auth/permission failures. Transient 5xx outages must retry.
                 if _is_permanent_matrix_auth_error(exc):
-                    logger.error("Matrix: permanent auth error, stopping sync: %s", describe_proxy_error(exc, matrix_redaction_proxy(self._proxy_url, self._homeserver)) or exc)
+                    detail = describe_proxy_error(exc, matrix_redaction_proxy(self._proxy_url, self._homeserver)) or exc
+                    logger.error("Matrix: permanent auth error, stopping sync: %s", detail)
+                    # A stopped sync must ALWAYS reach the gateway: the adapter owns the
+                    # reconnect signal, so without this the gateway never learns the
+                    # platform is down and no reconnection watcher starts (2026-12-15:
+                    # eight seats went deaf on one proxy blip). Mirrors the IRC
+                    # adapter's connection-lost path.
+                    self._set_fatal_error(
+                        "matrix_auth",
+                        f"Matrix sync stopped on a permanent auth error: {detail}",
+                        retryable=True)
+                    await self._notify_fatal_error()
                     return
                 logger.warning("Matrix: sync error: %s — retrying in 5s", describe_proxy_error(exc, matrix_redaction_proxy(self._proxy_url, self._homeserver)) or exc)
                 await asyncio.sleep(5)

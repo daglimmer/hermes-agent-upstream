@@ -1,11 +1,11 @@
 """Matrix sync-loop helpers split out of adapter.py: which sync errors are permanent."""
 
 
-# Auth errcodes that genuinely require re-authentication (never retried).
+# Auth errcodes that genuinely require re-authentication (never retried). M_FORBIDDEN is not
+# here: Synapse uses it for a per-room permission, a dead token is M_UNKNOWN_TOKEN.
 _MATRIX_PERMANENT_ERRCODES = frozenset({
     "m_unknown_token",
     "m_missing_token",
-    "m_forbidden",
 })
 
 
@@ -25,7 +25,37 @@ def _is_permanent_matrix_auth_error(exc: BaseException) -> bool:
     misclassify on a coincidental integer.
     """
     errcode = getattr(exc, "errcode", None)
-    if isinstance(errcode, str) and errcode.strip().lower() in _MATRIX_PERMANENT_ERRCODES:
-        return True
-    status = getattr(exc, "http_status", None)
-    return isinstance(status, int) and status in (401, 403)
+    if isinstance(errcode, str) and errcode.strip():
+        return errcode.strip().lower() in _MATRIX_PERMANENT_ERRCODES
+    # No errcode: not a homeserver answer. A proxy 403 is retried, a bare 401 is an auth refusal.
+    return getattr(exc, "http_status", None) == 401
+
+
+# Matrix errcodes that mean "the E2EE/session state is wrong" — a key-share
+# retry can fix those. Everything else (a proxy 403, a timeout, 5xx, a dropped
+# connection) is a transport fault that sharing keys cannot fix.
+_MATRIX_ENCRYPTION_ERRCODES = frozenset({
+    "m_unknown",
+    "m_unrecognized",
+})
+
+
+def _is_retryable_encryption_failure(exc: BaseException) -> bool:
+    """True only when a key-share retry can plausibly fix this send failure.
+
+    The E2EE retry branch used to catch EVERY exception, so a transport failure
+    (the Agent Vault proxy answering 403, a timeout) was retried through
+    ``share_keys()`` and the retry raised a DIFFERENT error — "Timeout context
+    manager should be used inside a task" — which then became the delivery
+    record and hid the real cause (2026-12-15, Ray's 11:34Z board report). A
+    retry that raises a different error is a second fault, not the same one, so
+    only an encryption/session failure earns the retry.
+    """
+    errcode = getattr(exc, "errcode", None)
+    if isinstance(errcode, str) and errcode.strip():
+        return errcode.strip().lower() in _MATRIX_ENCRYPTION_ERRCODES
+    text = str(exc).lower()
+    return any(marker in text for marker in (
+        "olm", "megolm", "encryption", "device key", "device_key", "key share",
+        "unknown device", "session not found", "no olm session",
+    ))
