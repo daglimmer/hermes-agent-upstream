@@ -23,7 +23,7 @@ from typing import Any, Optional
 
 from cron.executions import FIRER_FINISHED_STATES, get_execution
 from cron.jobs import EMPTY_PAYLOAD_ERROR, job_payload_is_empty
-from cron.monitor import commit_staged_monitor_state, job_has_monitor
+from cron.monitor import commit_staged_monitor_state, job_has_monitor, staged_monitor_state_is_current, stage_monitor_commit
 from cron import scheduler_authority as authority
 from cron.scheduler_authority import journal_path
 from hermes_constants import get_hermes_home
@@ -50,23 +50,43 @@ def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Opt
         return s._block_and_pause_job(job_id, job_name, EMPTY_PAYLOAD_ERROR), None, None
     script_path = job.get("script")
     to_commit = None
+    claim_by = None
     if prepared is not None and prepared["monitor_ok"]:
         monitor_context, to_commit = prepared["monitor_context"], prepared["monitor_state"]
-    else:
-        # An owner rechecking an edited monitor source stages too: it commits below, under the
-        # firer's claim, like a forwarded change.
-        restage: Optional[list] = [] if prepared is not None else staged
+        claim_by = prepared["claim_by"]
+    elif staged is None:
+        # The owner ran the gates itself (no forwarded observation): it observes the monitor here
+        # and stages the change for publishing after the agent run succeeds.
+        restage: list = []
         early, _extra, monitor_context = s._apply_monitor_gate(job, job_id, job_name, extra_prompt, restage)
         if early is not None:
             return early, None, None
-        if prepared is not None and restage:
+        if restage:
             to_commit = restage[0]
-    if to_commit is not None and prepared is not None:
-        if not commit_staged_monitor_state(job_id, to_commit, prepared["claim_by"]):
+            if prepared is not None:
+                # The firer's claim is the fire's claim: the owner publishes under it.
+                claim_by = prepared["claim_by"]
+            else:
+                claim = job.get("fire_claim")
+                claim_by = claim.get("by") if isinstance(claim, dict) else None
+    else:
+        # The firer observes the monitor and hands the change to the owner, which publishes it
+        # after its agent run succeeds. The firer never publishes: it does not run the agent.
+        early, _extra, monitor_context = s._apply_monitor_gate(job, job_id, job_name, extra_prompt, staged)
+        if early is not None:
+            return early, None, None
+    if to_commit is not None:
+        # The staged change is NOT published here: it is published after the agent run SUCCEEDS
+        # (cron/scheduler.py). A failed run must leave the stored hash untouched so the next
+        # tick re-detects the change and re-offers the alert (51021bfa62 — the 2026-12-06
+        # missed outage). What is checked here is only that this fire may still act on it.
+        if not staged_monitor_state_is_current(job_id, to_commit, claim_by):
             # This fire lost its claim, or a newer run already published (overlap after an expiry).
             s.logger.info("Job '%s': monitor change already published by another run, skipping agent", job_id)
             s.note_cron_skipped(job)
             return (True, "", s.SILENT_MARKER, None), None, None
+        # Hand the staged change to the run that will publish it after a successful agent run.
+        stage_monitor_commit(job, to_commit, claim_by)
     prerun_script = None
     if prepared is not None and prepared["prerun_script"] is not None:
         prerun_script = tuple(prepared["prerun_script"])

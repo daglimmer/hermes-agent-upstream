@@ -1495,19 +1495,22 @@ def _run_no_agent_job(
 
 
 def _apply_monitor_gate(
-    job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], staged: Optional[list] = None,
+    job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], staged: list,
 ) -> tuple[Optional[tuple], Optional[str], Optional[str]]:
     """Monitor gate (hash-suppressed change detection). Must run BEFORE any agent machinery so an
     unchanged tick costs no LLM/delivery. Returns ``(early_result | None, extra_prompt,
     monitor_context)``. Monitor context is runtime data and must remain distinct from a
     user-authored ``extra_prompt`` so the prompt scanner keeps its strict user-input boundary.
+    ``staged``: the list the observed change is handed back on. The change is NEVER persisted
+    here: the stored hash means "content the agent has successfully processed", so the owner
+    publishes it only after the agent run succeeds (cron/monitor.py).
     """
     from cron.monitor import check_monitor, job_has_monitor
 
     if not job_has_monitor(job):
         return None, extra_prompt, None
-    _mon = check_monitor(job, commit=staged is None)  # ``staged``: observe only, hand the new state back
-    if staged is not None and _mon.staged is not None:
+    _mon = check_monitor(job, commit=False)  # observe only: the hash is published after a successful run
+    if _mon.staged is not None:
         staged.append(_mon.staged)
     _mon_now = _hermes_now().strftime("%Y-%m-%d %H:%M:%S")
     header = _job_doc_header(job_name, job_id, _mon_now, "monitor")
@@ -2463,6 +2466,11 @@ def run_job(
         )
         logger.info("Job '%s' completed successfully", job_name)
         _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
+        # The agent run for the detected monitor change SUCCEEDED: publish the change now, so
+        # the next identical tick suppresses. A failed run leaves the stored hash untouched and
+        # the next tick re-detects the change and re-offers the alert (51021bfa62).
+        from cron.monitor import publish_staged_monitor_commit
+        publish_staged_monitor_commit(job)
         return True, output, final_response, None
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
