@@ -685,22 +685,36 @@
     }, []);  // eslint-disable-line react-hooks/exhaustive-deps
 
     // --- fetch full board ---------------------------------------------------
+    // Cards in the list carry a preview of their body. The search box looks
+    // through the whole text, so ask for it as long as there is a search.
+    const searching = search.trim() !== "";
+    // Requests can overtake each other. An answer older than the one on screen
+    // is dropped: late previews must not replace the whole texts a search is
+    // looking through. (Not "only the newest": on a busy board there is always
+    // a newer request under way, and nothing would ever be shown.)
+    const loadSeqRef = useRef(0);
+    const shownSeqRef = useRef(0);
     const loadBoard = useCallback(() => {
+      const seq = ++loadSeqRef.current;
       const qs = new URLSearchParams();
       if (tenantFilter) qs.set("tenant", tenantFilter);
       if (includeArchived) qs.set("include_archived", "true");
+      if (searching) qs.set("body", "full");
       const url = qs.toString() ? `${API}/board?${qs}` : `${API}/board`;
       return SDK.fetchJSON(withBoard(url, board))
         .then(function (data) {
+          if (seq < shownSeqRef.current) return;
+          shownSeqRef.current = seq;
           setBoardData(data);
           cursorRef.current = data.latest_event_id || 0;
           setError(null);
         })
         .catch(function (err) {
+          if (seq < shownSeqRef.current) return;
           setError(String(err && err.message ? err.message : err));
         })
         .finally(function () { setLoading(false); });
-    }, [tenantFilter, includeArchived, board]);
+    }, [tenantFilter, includeArchived, searching, board]);
 
     // --- load list of boards for the switcher ------------------------------
     const loadBoardList = useCallback(function () {
