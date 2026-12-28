@@ -130,10 +130,18 @@ class _CombinedCancelEvent:
     @property
     def reason(self) -> Optional[str]:
         """Why the run is being torn down, from whichever source fired — so a script or agent
-        stop never reports "fire claim lost" for an operator cancel (or the reverse)."""
+        stop never reports "fire claim lost" for an operator cancel (or the reverse).
+
+        A source that fired but carries NO reason of its own (the fire-claim heartbeat's raw
+        ``lost_ownership`` event) must not hide a source that does: the gateway's stop reason
+        rides on the transport/authority event, and losing it is what made a restart report the
+        legacy "cron fire ownership was lost" wording — a claim the runtime never lost.
+        """
         for event in self._events:
             if event.is_set():
-                return getattr(event, "reason", None)
+                reason = getattr(event, "reason", None)
+                if reason:
+                    return reason
         return None
 
 

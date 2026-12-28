@@ -1098,6 +1098,12 @@ def mark_running_jobs_interrupted(
     killed must never report success. ``only_owners`` (``(job_id, fire_owner)`` pairs) restricts
     marking. Tokens go into ``_interrupted_job_ids`` BEFORE ``last_status`` is written so
     ``run_one_job`` sees them.
+
+    The gateway tearing down IS the runtime taking the fire: the job did not cause it. So the
+    dropped occurrence is booked with the distinct ``interrupted_by_restart`` outcome — no
+    failure streak, no ``last_error``, no failure ping — and it is re-armed so the round still
+    happens once the gateway is back (cron/restart_interrupt.py). Booking it as a failure is
+    the false failure this card is about.
     """
     with _running_lock:
         restart_safe_waiters = set(_restart_safe_waiter_job_ids)
@@ -1139,8 +1145,13 @@ def mark_running_jobs_interrupted(
             continue
         try:
             with use_cron_store(profile_home):
+                from cron.restart_interrupt import REASON
+
                 if mark_job_run(
-                    job_id, False, reason, expected_fire_owner=fire_owner):
+                        job_id, False, f"{REASON} {reason}",
+                        expected_fire_owner=fire_owner,
+                        status="interrupted_by_restart",
+                        restart_interrupt=True):
                     marked.append(job_id)
         except Exception as e:
             logger.warning("Failed to mark job %s interrupted: %s", job_id, e)
@@ -1495,19 +1506,22 @@ def _run_no_agent_job(
 
 
 def _apply_monitor_gate(
-    job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], staged: Optional[list] = None,
+    job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], staged: list,
 ) -> tuple[Optional[tuple], Optional[str], Optional[str]]:
     """Monitor gate (hash-suppressed change detection). Must run BEFORE any agent machinery so an
     unchanged tick costs no LLM/delivery. Returns ``(early_result | None, extra_prompt,
     monitor_context)``. Monitor context is runtime data and must remain distinct from a
     user-authored ``extra_prompt`` so the prompt scanner keeps its strict user-input boundary.
+    ``staged``: the list the observed change is handed back on. The change is NEVER persisted
+    here: the stored hash means "content the agent has successfully processed", so the owner
+    publishes it only after the agent run succeeds (cron/monitor.py).
     """
     from cron.monitor import check_monitor, job_has_monitor
 
     if not job_has_monitor(job):
         return None, extra_prompt, None
-    _mon = check_monitor(job, commit=staged is None)  # ``staged``: observe only, hand the new state back
-    if staged is not None and _mon.staged is not None:
+    _mon = check_monitor(job, commit=False)  # observe only: the hash is published after a successful run
+    if _mon.staged is not None:
         staged.append(_mon.staged)
     _mon_now = _hermes_now().strftime("%Y-%m-%d %H:%M:%S")
     header = _job_doc_header(job_name, job_id, _mon_now, "monitor")
@@ -1881,6 +1895,15 @@ def _run_agent_with_watchdog(
         if cancel_event is None or not cancel_event.is_set():
             return
         reason = cancel_reason(cancel_event)
+        if reason == "cron fire ownership was lost":
+            # The legacy wording is the fallback for "no source carried a reason". When the
+            # gateway's own shutdown marker already booked this fire as interrupted, the real
+            # cause is the runtime stopping — not a lost claim. Say so, so the booking (and the
+            # receipt-recovery tail in the NEXT process) classifies it as a restart, not a
+            # failure (cron/restart_interrupt.py).
+            from cron.restart_interrupt import interrupted_reason_for_job
+
+            reason = interrupted_reason_for_job(job_id) or reason
         if agent is not None and hasattr(agent, "interrupt"):
             agent.interrupt(f"Cron run stopped: {reason}")
         raise RuntimeError(f"Cron job '{job_name}' was stopped: {reason}")
@@ -2463,6 +2486,11 @@ def run_job(
         )
         logger.info("Job '%s' completed successfully", job_name)
         _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
+        # The agent run for the detected monitor change SUCCEEDED: publish the change now, so
+        # the next identical tick suppresses. A failed run leaves the stored hash untouched and
+        # the next tick re-detects the change and re-offers the alert (51021bfa62).
+        from cron.monitor import publish_staged_monitor_commit
+        publish_staged_monitor_commit(job)
         return True, output, final_response, None
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
@@ -2767,6 +2795,12 @@ def _compose_run_delivery(
         deliver_content = final_response
         _resolve_incidents_for_recovered_job(job)
     else:
+        # A fire lost to a gateway restart is not a job failure: no failure ping and no
+        # incident row — the job must not carry a failure it did not cause. The re-armed
+        # fire produces the real report.
+        from cron.restart_interrupt import is_restart_interrupt
+        if is_restart_interrupt(err):
+            return "", False, True, False, None
         # Record the job+error signature once; withhold the per-run ping while the operator
         # already acked it (closed) or was already told (alerted, inside the reminder cooldown).
         incident_acked, failure_incident_id = _upsert_incident_for_failure(

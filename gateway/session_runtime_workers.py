@@ -373,6 +373,15 @@ def stop_authority_work(authority):
             # Stop, which drops a leftover steer and ends the chat's open provider outage.
             interrupt_for_stop(authority, holder[0], 'Profile runtime is stopping', tool_reason='gateway shutdown')
     for cancel in getattr(authority, '_cron_cancellations', {}).values():
+        # Say WHY the run is being torn down. Without a reason the run falls back to
+        # the legacy "cron fire ownership was lost" wording, which is a lie here and
+        # reads as a job failure the job never caused.
+        from cron.restart_interrupt import REASON
+        if getattr(cancel, 'reason', None) is None:
+            try:
+                cancel.reason = REASON
+            except (AttributeError, TypeError):
+                pass
         cancel.set()
 
 
