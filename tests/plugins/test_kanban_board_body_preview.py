@@ -98,3 +98,24 @@ def test_the_key_changes_with_the_text_behind_the_preview(client):
 
 def test_an_unknown_form_is_refused_not_guessed(client):
     assert client.get("/api/plugins/kanban/board?body=all").status_code == 422
+
+
+@pytest.mark.parametrize("form", ["preview", "full"])
+def test_the_answer_is_byte_for_byte_what_the_generic_encoder_sent(client, form):
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+
+    odd = ["é ü 漢字 🦉 \u202e", "tab\tquote\" back\\slash </script>", "line\r\nend\u2028\u2029\x00\x07", "", None, LONG + "🦉" * 300]
+    ids = [_add(client, title=f"odd {i} 🦉", body=b, priority=i, tenant="ü" if i % 2 else None) for i, b in enumerate(odd)]
+    _add(client, title="child", parents=ids[:2])
+    r = client.patch(f"/api/plugins/kanban/tasks/{ids[2]}", json={"status": "done", "result": "klaar ✓", "summary": "é" * 300})
+    assert r.status_code == 200, r.text
+
+    plugin = sys.modules["hermes_kanban_plugin_body_preview_test"]
+    for _ in range(5):  # ``now`` and the ages tick each second: compare two reads of the same second
+        data = plugin.get_board(tenant=None, include_archived=False, board=None, workflow_template_id=None, current_step_key=None, body=form)
+        got = client.get(f"/api/plugins/kanban/board?body={form}")
+        if got.json()["now"] == data["now"]:
+            break
+    assert got.content == JSONResponse(jsonable_encoder(data)).body
+    assert got.headers["content-type"] == "application/json"

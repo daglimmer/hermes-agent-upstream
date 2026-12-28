@@ -27,7 +27,7 @@ from typing import Any, Callable, Iterator, Literal, Optional
 
 from fastapi import (
     APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
@@ -420,7 +420,22 @@ def get_board(
             "assignees": assignees, "latest_event_id": int(latest_event_id), "now": int(time.time())}
 
 
-_read_board = coalesced_read(get_board)
+def _board_json(
+    tenant: Optional[str], include_archived: bool, board: Optional[str], workflow_template_id: Optional[str],
+    current_step_key: Optional[str], body: str) -> bytes:
+    """``get_board`` as the bytes to send, made in the reader's thread.
+
+    The board is plain dicts, lists, strings and numbers, so FastAPI's generic
+    encoder walks every field of every card in Python only to hand back the same
+    thing. The settings are those of Starlette's ``JSONResponse``.
+    """
+    data = get_board(
+        tenant=tenant, include_archived=include_archived, board=board,
+        workflow_template_id=workflow_template_id, current_step_key=current_step_key, body=body)
+    return json.dumps(data, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")).encode("utf-8")
+
+
+_read_board = coalesced_read(_board_json)
 
 
 @router.get("/board")
@@ -433,7 +448,7 @@ async def get_board_endpoint(
     body: Literal["preview", "full"] = _BODY_Q,
 ):
     # Resolve selection before keying so a board switch cannot join an older read.
-    return await _read_board(
+    content = await _read_board(
         tenant=tenant,
         include_archived=include_archived,
         board=board or kanban_db.get_current_board(),
@@ -441,6 +456,7 @@ async def get_board_endpoint(
         current_step_key=current_step_key,
         body=body,
     )
+    return Response(content=content, media_type="application/json")
 
 
 # --- GET /tasks/:id ---------------------------------------------------------
