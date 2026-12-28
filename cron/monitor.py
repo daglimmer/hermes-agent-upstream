@@ -34,6 +34,12 @@ MAX_URL_REDIRECTS = 5
 
 _SNAPSHOT_FILENAME = "monitor_last_output.txt"
 
+# In-memory key under which the owner holds a staged monitor change between the admission
+# check (cron/scheduler_pregate.py) and the publish after a successful agent run
+# (cron/scheduler.py). Never written to jobs.json: it lives only on the in-memory job dict
+# for the duration of one run.
+PENDING_COMMIT_KEY = "_monitor_pending_commit"
+
 
 @dataclass
 class MonitorOutcome:
@@ -187,9 +193,12 @@ def job_has_monitor(job: dict) -> bool:
 def check_monitor(job: dict, *, commit: bool = True) -> MonitorOutcome:
     """Run the monitor source and decide whether the agent should run.
 
-    On change (or first run) the new hash + snapshot are persisted BEFORE the agent runs — detection
-    time is the state boundary, so a failed agent run doesn't re-alert on the same content forever.
-    On failure nothing is persisted.
+    On change (or first run) the new hash + snapshot are STAGED, not persisted: the stored hash
+    means "content the agent has SUCCESSFULLY processed", so a failed agent run leaves it
+    untouched and the next tick re-detects the change and re-offers the alert (51021bfa62 —
+    the missed outage). The staged change is published by
+    :func:`commit_staged_monitor_state` once the agent run succeeds.
+    On failure nothing is staged or persisted.
     """
     job_id = str(job.get("id") or "")
     ok, output = _run_monitor_source(job)
@@ -212,6 +221,52 @@ def check_monitor(job: dict, *, commit: bool = True) -> MonitorOutcome:
                               staged={"hash": new_hash, "output": output, "baseline": last_hash})
     _persist_monitor_state(job_id, new_hash, output)
     return MonitorOutcome(ok=True, changed=True, first_run=first_run, context_block=context_block)
+
+
+def stage_monitor_commit(job: dict, staged: dict, claim_by: Optional[str] = None) -> None:
+    """Hold a staged monitor change on the in-memory job dict until the agent run succeeds.
+
+    The staged change travels with the RUN (the owner that runs the agent is the one that
+    publishes it), so it is held on the job dict, never in jobs.json.
+    """
+    job[PENDING_COMMIT_KEY] = {"staged": staged, "claim_by": claim_by}
+
+
+def publish_staged_monitor_commit(job: dict) -> bool:
+    """Publish the staged monitor change of a run whose agent run SUCCEEDED.
+
+    True: the change is published (the next identical tick is suppressed). False: this run may
+    not publish it (it lost its claim, or a newer run already published) — the change stays
+    uncommitted, so the next tick re-detects it.
+    """
+    from cron.monitor import PENDING_COMMIT_KEY, commit_staged_monitor_state
+
+    pending = job.pop(PENDING_COMMIT_KEY, None)
+    if not pending:
+        return False
+    job_id = str(job.get("id") or "")
+    return commit_staged_monitor_state(job_id, pending["staged"], pending.get("claim_by"))
+
+
+def staged_monitor_state_is_current(job_id: str, staged: dict, claim_by: Optional[str] = None) -> bool:
+    """True when this fire may still publish the staged change.
+
+    The publish itself is DEFERRED to the agent run's success, so the admission-time question
+    ("is this observation still the one to act on?") is asked separately: this fire still owns
+    the job's claim, and the stored hash is still the baseline the change was diffed against. A
+    fire that lost its claim, or a newer run that already published, must not act on it.
+    """
+    from cron.jobs import _jobs_lock, get_job
+
+    with _jobs_lock():
+        job = get_job(job_id) or {}
+        claim = job.get("fire_claim")
+        owner = claim.get("by") if isinstance(claim, dict) else None
+        raw_state = job.get("monitor_state")
+        current = raw_state.get("last_output_hash") if isinstance(raw_state, dict) else None
+        if claim_by is not None and owner != claim_by:
+            return False
+        return current == staged.get("baseline")
 
 
 def commit_staged_monitor_state(job_id: str, staged: dict, claim_by: Optional[str] = None) -> bool:
