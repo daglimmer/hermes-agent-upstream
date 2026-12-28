@@ -1209,23 +1209,27 @@ export function KanbanBoardPage() {
 
   const total = filtered?.columns.reduce((sum, col) => sum + col.tasks.length, 0) ?? 0
 
+  // The board can be cached in several forms (previews or whole texts, with or
+  // without archived cards). An optimistic change goes to all of them and a
+  // rejected one restores each under its own key, also when a search started
+  // or ended while the request was on its way.
+  const changeBoards = async (change: (cached: KanbanBoard) => KanbanBoard) => {
+    const forms = { queryKey: [...boardKeyPrefix(scope), slug] }
+    await qc.cancelQueries(forms)
+    const previous = qc.getQueriesData<KanbanBoard>(forms)
+    qc.setQueriesData<KanbanBoard>(forms, cached => cached && change(cached))
+
+    return { previous }
+  }
+
+  const restoreBoards = (context?: Awaited<ReturnType<typeof changeBoards>>) =>
+    context?.previous.forEach(([key, cached]) => qc.setQueryData(key, cached))
+
   const moveMut = useMutation({
     mutationFn: ({ id, status }: { id: string; status: string }) => patchTask(id, { status }),
-    onMutate: async ({ id, status }) => {
-      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived, searching) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived, searching))
-
-      if (previous) {
-        qc.setQueryData(boardKey(scope, slug, archived, searching), moveCard(previous, id, status))
-      }
-
-      return { previous }
-    },
+    onMutate: ({ id, status }) => changeBoards(cached => moveCard(cached, id, status)),
     onError: (err, _vars, context) => {
-      if (context?.previous) {
-        qc.setQueryData(boardKey(scope, slug, archived, searching), context.previous)
-      }
-
+      restoreBoards(context)
       host.notify({ kind: 'error', message: errText(err) })
     },
     onSettled: (_data, _err, vars) => {
@@ -1236,21 +1240,9 @@ export function KanbanBoardPage() {
 
   const deleteMut = useMutation({
     mutationFn: (id: string) => deleteTask(id),
-    onMutate: async id => {
-      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived, searching) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived, searching))
-
-      if (previous) {
-        qc.setQueryData(boardKey(scope, slug, archived, searching), removeCard(previous, id))
-      }
-
-      return { previous }
-    },
+    onMutate: id => changeBoards(cached => removeCard(cached, id)),
     onError: (err, _id, context) => {
-      if (context?.previous) {
-        qc.setQueryData(boardKey(scope, slug, archived, searching), context.previous)
-      }
-
+      restoreBoards(context)
       host.notify({ kind: 'error', message: errText(err) })
     },
     onSettled: () => void qc.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
