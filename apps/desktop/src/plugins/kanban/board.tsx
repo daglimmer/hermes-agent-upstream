@@ -1105,19 +1105,22 @@ export function KanbanBoardPage() {
   const scope = useKanbanScope()
   const slug = useValue($boardSlug)
   const [archived, setArchived] = useState(false)
+  const [search, setSearch] = useState('')
+  const searching = search.trim() !== ''
 
   // Live updates ride the events socket (bindApi); this interval is only the
   // slow heartbeat for socketless paths (OAuth remotes, dropped connections).
   const { data: board, error } = useQuery({
-    queryFn: () => fetchBoard(archived),
-    queryKey: boardKey(scope, slug, archived),
+    queryFn: () => fetchBoard(archived, searching),
+    queryKey: boardKey(scope, slug, archived, searching),
+    // The same board in its other form, so starting a search never blanks the page.
+    placeholderData: () => qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived, !searching)),
     refetchInterval: 60_000
   })
 
   const [openId, setOpenId] = useState<null | string>(null)
   const [addStatus, setAddStatus] = useState<null | string>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [search, setSearch] = useState('')
   const [tenant, setTenant] = useState('')
   const [assignee, setAssignee] = useState('')
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
@@ -1209,18 +1212,18 @@ export function KanbanBoardPage() {
   const moveMut = useMutation({
     mutationFn: ({ id, status }: { id: string; status: string }) => patchTask(id, { status }),
     onMutate: async ({ id, status }) => {
-      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived))
+      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived, searching) })
+      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived, searching))
 
       if (previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), moveCard(previous, id, status))
+        qc.setQueryData(boardKey(scope, slug, archived, searching), moveCard(previous, id, status))
       }
 
       return { previous }
     },
     onError: (err, _vars, context) => {
       if (context?.previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), context.previous)
+        qc.setQueryData(boardKey(scope, slug, archived, searching), context.previous)
       }
 
       host.notify({ kind: 'error', message: errText(err) })
@@ -1234,18 +1237,18 @@ export function KanbanBoardPage() {
   const deleteMut = useMutation({
     mutationFn: (id: string) => deleteTask(id),
     onMutate: async id => {
-      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived))
+      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived, searching) })
+      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived, searching))
 
       if (previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), removeCard(previous, id))
+        qc.setQueryData(boardKey(scope, slug, archived, searching), removeCard(previous, id))
       }
 
       return { previous }
     },
     onError: (err, _id, context) => {
       if (context?.previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), context.previous)
+        qc.setQueryData(boardKey(scope, slug, archived, searching), context.previous)
       }
 
       host.notify({ kind: 'error', message: errText(err) })

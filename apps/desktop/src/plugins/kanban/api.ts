@@ -417,8 +417,10 @@ function withBoard(path: string, params: Record<string, string> = {}): string {
 /** Prefix matching every board query on one connection (all slugs, both
  *  archived views) — the mutation-settled invalidation target. */
 export const boardKeyPrefix = (scope: string) => ['kanban', 'board', scope] as const
-export const boardKey = (scope: string, slug: string, archived: boolean) =>
-  [...boardKeyPrefix(scope), slug, archived] as const
+export const boardKey = (scope: string, slug: string, archived: boolean, full = false) =>
+  full
+    ? ([...boardKeyPrefix(scope), slug, archived, 'full'] as const)
+    : ([...boardKeyPrefix(scope), slug, archived] as const)
 export const taskKey = (scope: string, slug: string, id: string) => ['kanban', 'task', scope, slug, id] as const
 export const logKey = (scope: string, slug: string, id: string) => ['kanban', 'log', scope, slug, id] as const
 export const boardsKey = (scope: string) => ['kanban', 'boards', scope] as const
@@ -428,8 +430,11 @@ export const orchestrationKey = (scope: string) => ['kanban', 'orchestration', s
 
 // ── reads ─────────────────────────────────────────────────────────────────────
 
-export const fetchBoard = (archived: boolean) =>
-  call<KanbanBoard>(withBoard('/board', archived ? { include_archived: 'true' } : {}))
+/** Cards carry a preview of their body; `full` asks for every word (the search box looks through it). */
+export const fetchBoard = (archived: boolean, full = false) =>
+  call<KanbanBoard>(
+    withBoard('/board', { ...(archived ? { include_archived: 'true' } : {}), ...(full ? { body: 'full' } : {}) })
+  )
 
 export const fetchTask = async (id: string) => {
   const downloadAttachment = captureGatewayFileDownload()

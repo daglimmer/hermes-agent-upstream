@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import hashlib
 import importlib
 import json
 import logging
@@ -22,7 +23,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Literal, Optional
 
 from fastapi import (
     APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
@@ -217,6 +218,7 @@ def _errors_to_500(prefix: str) -> Iterator[None]:
 BOARD_COLUMNS: list[str] = list(kanban_workflow.DEFAULT_WORKFLOW.keys())
 
 _CARD_SUMMARY_PREVIEW_CHARS = 200
+_CARD_BODY_PREVIEW_CHARS = 200
 
 
 def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
@@ -233,6 +235,20 @@ def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
     # start; after a retry the run clock must tick from the fresh run).
     d["current_run_started_at"] = current_run_started_at
     return d
+
+
+def _preview_body(d: dict[str, Any]) -> None:
+    """Shorten a list card's ``body`` in place and say so on the card.
+
+    ``body_truncated`` tells a reader it holds a preview, and ``body_key`` changes
+    when the full text does, so a client that needs every word can keep its own
+    copy and re-read only the cards whose text changed.
+    """
+    body = d.get("body") or ""
+    d["body_truncated"] = len(body) > _CARD_BODY_PREVIEW_CHARS
+    if d["body_truncated"]:
+        d["body_key"] = hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        d["body"] = body[:_CARD_BODY_PREVIEW_CHARS]
 
 
 def _attachment_dict(a: kanban_db.Attachment) -> dict[str, Any]:
@@ -332,12 +348,16 @@ def _link_tasks(conn: sqlite3.Connection, links: dict[str, list[str]]) -> list[d
 
 # --- GET /board -------------------------------------------------------------
 
+_BODY_Q = Query("preview", description="'preview' (default) shortens each card's body; 'full' sends all of it")
+
+
 def get_board(
     tenant: Optional[str] = Query(None, description="Filter to a single tenant"),
     include_archived: bool = Query(False),
     board: Optional[str] = _BOARD_Q,
     workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
-    current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key")):
+    current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
+    body: Literal["preview", "full"] = _BODY_Q):
     """Full board grouped by status column; omitting ``board`` uses the active board
     (``HERMES_KANBAN_BOARD`` env → on-disk ``current`` pointer → ``default``)."""
     with _board_conn(board) as (board, conn):
@@ -372,6 +392,8 @@ def get_board(
             full = summary_map.get(t.id)
             d = _task_dict(t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
                            current_run_started_at=run_start_map.get(t.id))
+            if body != "full":
+                _preview_body(d)  # one long card text costs every reader of the list; the whole text is on /tasks/:id
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
@@ -408,6 +430,7 @@ async def get_board_endpoint(
     board: Optional[str] = _BOARD_Q,
     workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
     current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
+    body: Literal["preview", "full"] = _BODY_Q,
 ):
     # Resolve selection before keying so a board switch cannot join an older read.
     return await _read_board(
@@ -416,6 +439,7 @@ async def get_board_endpoint(
         board=board or kanban_db.get_current_board(),
         workflow_template_id=workflow_template_id,
         current_step_key=current_step_key,
+        body=body,
     )
 
 
